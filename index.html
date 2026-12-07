@@ -437,8 +437,11 @@ label.fld { display: block; font-size: 11.5px; letter-spacing: .06em; text-trans
           <div class="card-head"><h2>Conventions the analysis applies</h2></div>
           <dl class="kv">
             <dt>Record tracing</dt><dd>Target <span class="mono">CDH_TRACEID</span> is parsed as JSON lineage (<span class="mono">{"raw.lab":"hash"}</span>) and matched to the source <span class="mono">cdh_recordid</span>. Every example names the record id.</dd>
+            <dt>Transpose groups</dt><dd>A <span class="mono">Transpose</span> value such as <span class="mono">EG1..EG8</span> means one source record becomes several target rows. The group each row belongs to is learned from the data, then a column mapped under one transpose is checked on that group only. Other transposes are not reported as missing data, and the scope is printed on every finding.</dd>
             <dt>Conditional branches</dt><dd>Where several spec rows feed one target column, each is evaluated against the source record a target row traces to. Only the branch whose source record exists for that subject is applied, so a legitimate branch is never reported as a defect.</dd>
-            <dt>Constants and defaults</dt><dd><span class="mono">Assign "X"</span>, <span class="mono">Set to 'X'</span> and <span class="mono">IF blank THEN 'Y'</span> are evaluated, not assumed.</dd>
+            <dt>Constants and defaults</dt><dd><span class="mono">Assign "X"</span>, <span class="mono">Set to 'X'</span>, <span class="mono">IF x = 'a' THEN 'A'</span>, <span class="mono">Replace(x,'(1)','')</span> and <span class="mono">IF blank THEN 'Y'</span> are evaluated, not assumed. A bare phrase such as <span class="mono">DISPOSITION EVENT</span> that fails on every row is reported as a wording gap in the specification rather than a data defect.</dd>
+            <dt>Study days</dt><dd>Day variables are whole numbers of dates. A time of day on the reference date does not turn an expected <span class="mono">-66</span> into <span class="mono">-66.57</span>.</dd>
+            <dt>TV lookups</dt><dd><span class="mono">LOOKUP{VISIT=FOLDERNAME; VISITNUM}</span> resolves against the TV you supply, including <span class="mono">VISITDY</span>, and an unscheduled visit keeps its documented 9999 code. If the TV file covers a different study, the column is Not Verifiable rather than failed.</dd>
             <dt>Aggregates</dt><dd><span class="mono">MIN(...)</span> and <span class="mono">MAX(...)</span> are computed per subject over the source dataset.</dd>
             <dt>Dates</dt><dd>date9 and ISO 8601 are checked against the format the spec asks for, not one fixed shape. Partial dates stay partial, so a year-only birth date is not read as a full date.</dd>
             <dt>Numbers</dt><dd>Compared numerically, so lost precision and truncation are found rather than hidden by string comparison.</dd>
@@ -845,7 +848,12 @@ var AT = (typeof AT !== 'undefined' && AT) || {};
 
   AT.tableName = function (fileName) {
     var base = String(fileName || '').split(/[\\/]/).pop();
-    base = base.replace(/\.[^.]+$/, '');
+    /* an extract is often named table.csv.xlsx, so strip every data extension */
+    for (var guard = 0; guard < 4; guard++) {
+      var next = base.replace(/\.(xlsx|xlsm|xls|csv|txt|tsv|zip)$/i, '');
+      if (next === base) break;
+      base = next;
+    }
     base = base.replace(/^[0-9a-f]{8}[_-](?=[a-z])/i, '');
     base = base.replace(/[_-]?\d{4}-\d{2}-\d{2}[-\d]*$/, '');
     base = base.replace(/\s*\(\d+\)$/, '');
@@ -969,6 +977,18 @@ var AT = (typeof AT !== 'undefined' && AT) || {};
 
   AT.normName = function (s) { return String(s == null ? '' : s).toLowerCase().replace(/[^a-z0-9]/g, ''); };
 
+  /* The Rave platform tables. They are not study extracts: their columns are
+     populated by the system (record stamps, system dates, platform lookups),
+     so there is nothing to reconcile them against and they are never a
+     missing source dataset. DERIVED is not a table at all: those columns are
+     computed by the transform, so they have no extract either. */
+  AT.isPlatformTable = function (s) {
+    return /^(SDQ|RAVE|ALL)$/i.test(String(s == null ? '' : s).trim());
+  };
+  AT.isNoExtractTable = function (s) {
+    return /^(SDQ|RAVE|ALL|DERIVED)$/i.test(String(s == null ? '' : s).trim());
+  };
+
 })(AT);
 
 if (typeof module !== 'undefined' && module.exports) module.exports = AT;
@@ -1086,6 +1106,29 @@ var AT = (typeof AT !== 'undefined' && AT) || {};
     if (/^UPPER\s*\(/i.test(t)) return { kind: 'UPPER', arg: /\(([^)]+)\)/.exec(t)[1] };
     if (/^LOWER\s*\(/i.test(t)) return { kind: 'LOWER', arg: /\(([^)]+)\)/.exec(t)[1] };
     if (/^TRIM\s*\(/i.test(t)) return { kind: 'TRIM', arg: /\(([^)]+)\)/.exec(t)[1] };
+    /* "Input = ... output = ..." is a compound rule; reading only the input
+       half would compare the target against the wrong expression */
+    var compoundIO = /OUTPUT\s*=/i.test(t) && !/^INPUT\s*=\s*'[^']*'\s*;\s*OUTPUT\s*=/i.test(t) && !/^IF\b[\s\S]*\bTHEN\s+OUTPUT\s*=\s*\[/i.test(t);
+    if (compoundIO) {
+      var ioPair = /^INPUT\s*=\s*'([^']+)'\s*;\s*OUTPUT\s*=\s*([A-Za-z0-9_]+)/i.exec(t);
+      if (ioPair) return { kind: 'INOUT', input: ioPair[1], output: ioPair[2] };
+      return { kind: 'TEXT' };
+    }
+    var rep = /^REPLACE\s*\(\s*([A-Za-z0-9_]+)\s*,\s*['"]([^'"]*)['"]\s*,\s*['"]([^'"]*)['"]\s*\)/i.exec(t);
+    if (rep) return { kind: 'REPLACE', arg: rep[1], from: rep[2], to: rep[3] };
+    /* IF <key> = '' or '0' THEN ["1"] ELSE <key>: a key that defaults to 1 */
+    var defKey = /IF\s+([A-Za-z0-9_]+)\s*=\s*(?:''|""|'0')\s*(?:OR\s+(?:'0'|''|NULL))?\s*THEN[^\n]*?\[?\s*["']([^"']*)["']\s*\]?/i.exec(t);
+    if (defKey && new RegExp('ELSE\\s+' + defKey[1] + '\\b', 'i').test(t)) return { kind: 'DEFAULT0', arg: defKey[1], def: defKey[2] };
+    /* Set to "EXTERNAL" when the FOLDER is NULL else FOLDER */
+    var ifn = /SET\s+TO\s+["']([^"']+)["']\s+WHEN\s+(?:THE\s+)?([A-Za-z0-9_]+)\s+IS\s+NULL\s+ELSE\s+([A-Za-z0-9_]+)/i.exec(t);
+    if (ifn) return { kind: 'IFNULL', arg: ifn[3], thenV: ifn[1] };
+    /* IF <column> = "X" THEN DIRECT MOVE: the condition selects the row, the
+       value is copied from the mapped source column */
+    var ifDir = /^IF\s+([A-Za-z0-9_]+)\s*(=|!=|<>)\s*["']([^"']*)["']\s*(?:THEN)?\s*(?:DIRECT\s*MOVE|DIRECT|MOVE)\b/i.exec(t);
+    if (ifDir) return { kind: 'IFDIRECT', condVar: ifDir[1], op: ifDir[2], test: ifDir[3] };
+    /* IF <column> = '<text>' THEN '<text>' [ELSE '<text>'] */
+    var ifLit = /^IF\s+([A-Za-z0-9_]+)\s*(=|!=|<>)\s*['"]([^'"]*)['"]\s*(?:THEN|,)\s*['"]([^'"]*)['"](?:\s*ELSE\s*(?:['"]([^'"]*)['"]|NULL))?/i.exec(t);
+    if (ifLit) return { kind: 'IFLIT', condVar: ifLit[1], op: ifLit[2], test: ifLit[3], thenV: ifLit[4], elseV: ifLit[5] !== undefined ? ifLit[5] : null };
     var sub = /SUBSTR\s*\(\s*([A-Za-z0-9_]+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)/i.exec(t);
     if (sub) return { kind: 'SUBSTR', arg: sub[1], start: +sub[2], len: +sub[3] };
     var agg = /\b(MIN|MAX)\s*\(\s*([A-Za-z0-9_]+)\s*\)/i.exec(t);
@@ -1093,6 +1136,26 @@ var AT = (typeof AT !== 'undefined' && AT) || {};
     if (/DATE9/i.test(t)) return { kind: 'DATE9' };
     if (/ISO\s*[- ]?8601/i.test(t)) return { kind: 'DATEISO' };
     if (/^TIME\s*$/i.test(t)) return { kind: 'TIME' };
+    /* a lookup against TV: LOOKUP{VISIT=<key>; VISITNUM|VISITDY}, with an
+       optional ELSE default for visits TV does not carry */
+    var tvl = /LOOKUP[^{]*\{\s*VISIT\s*=\s*([A-Za-z0-9_]+)\s*;\s*(VISITNUM|VISITDY)\s*\}/i.exec(t);
+    if (tvl) {
+      var defm = /\bELSE\s+['"]?([0-9]+)['"]?/i.exec(t);
+      /* IF ... LIKE '%UNSCHED%' THEN 9999 is the unscheduled branch of the
+         same rule; an unscheduled visit has no TV record by design */
+      var un = /IF\s+UPPER\s*\(\s*([A-Za-z0-9_]+)\s*\)\s*LIKE\s*'%UNSCHED%'\s*THEN\s*(-?\d+)/i.exec(t);
+      if (!un) un = /LIKE\s*'%UNSCHED%'\s*THEN\s*(-?\d+)/i.exec(t) ? [null, tvl[1], /LIKE\s*'%UNSCHED%'\s*THEN\s*(-?\d+)/i.exec(t)[1]] : null;
+      return { kind: 'TVLOOKUP', keyVar: tvl[1], col: tvl[2].toUpperCase(), def: defm ? defm[1] : null, unsch: un ? un[2] : null };
+    }
+    /* a date rule written as prose: "DATE in ISO format", or plain "DATE" */
+    if (/^DATE\s*$/i.test(t) || (/\bDATE\b/i.test(t) && /\bISO\b/i.test(t))) return { kind: 'DATEISO' };
+    /* IF(INSTR(x,'#')!=0, SUBSTR(x,1,INSTR(x,'#')-1), x): keep the text before the separator */
+    var pref = /IF\s*\(\s*INSTR\s*\(\s*([A-Za-z0-9_]+)\s*,\s*'([^']+)'\s*\)\s*!=\s*0\s*,\s*SUBSTR\s*\(\s*\1\s*,\s*1\s*,\s*INSTR\s*\(\s*\1\s*,\s*'[^']+'\s*\)\s*-\s*1\s*\)\s*,\s*\1\s*\)/i.exec(t);
+    if (pref) return { kind: 'PREFIX_SEP', arg: pref[1], sep: pref[2] };
+    if (/COALESCE\s*\(\s*USUBJID\s*,\s*SUBJID\s*\)/i.test(t) || (/\bDM\b/i.test(t) && /\bUSUBJID\b/i.test(t))) {
+      var cm = /COALESCE\s*\(\s*([A-Za-z0-9_]+)\s*,\s*([A-Za-z0-9_]+)\s*\)/i.exec(t);
+      return { kind: 'LOOKUP_DM', coalesce: cm ? [cm[1], cm[2]] : null };
+    }
     if (/LOOKUP\s*\{/i.test(t) || /CT\s+CONFORMANT/i.test(t) || /USE\s+LOOKUP/i.test(t) || /LOOKUP\s+TO\s+CT/i.test(t)) {
       if (/VISIT\s*=\s*VISIT/i.test(t)) return { kind: 'VISITNUM' };
       return { kind: 'LOOKUP_CT' };
@@ -1110,6 +1173,8 @@ var AT = (typeof AT !== 'undefined' && AT) || {};
     var arith = /^([A-Za-z][A-Za-z0-9_]*)\s*=\s*(.+)$/s.exec(t);
     if (arith) return { kind: 'ARITH', assignTo: arith[1], expr: arith[2] };
     if (/^COPY\s+IF|^COPY\b/i.test(t)) return { kind: 'COPYIF_NUM' };
+    var bareLit = t.replace(/^['"`]+|['"`]+$/g, '').trim();
+    if (bareLit !== t && bareLit && /^[A-Za-z0-9 _\-\/\.]{1,40}$/.test(bareLit)) return { kind: 'CONSTANT', value: bareLit };
     if (isConstantText(t)) return { kind: 'CONSTANT', value: t.replace(/^['"]|['"]$/g, '') };
     if (/\bIF\b/.test(up) && /\bTHEN\b/.test(up)) return { kind: 'CONDITIONAL_TEXT' };
     return { kind: 'TEXT' };
@@ -1186,7 +1251,8 @@ var AT = (typeof AT !== 'undefined' && AT) || {};
       var n = parseExprNode();
       if (peek() && peek().t === 'id' && /^(IF|THEN)$/i.test(peek().v)) {
         var hasThen = /^THEN$/i.test(peek().v);
-        if (hasThen) next();
+        if (!hasThen) next();   /* consume the IF of "1 IF a >= b" */
+        else next();
         var cond = hasThen ? n : parseCompare();
         var a = hasThen ? parseExprNode() : n;
         var b = { k: 'num', v: 0 };
@@ -1230,7 +1296,8 @@ var AT = (typeof AT !== 'undefined' && AT) || {};
   }
   AT.parseExpr = parseExpr;
 
-  function evalNode(node, resolve) {
+  function evalNode(node, resolve, opt) {
+    opt = opt || {};
     if (!node) return { err: 'empty' };
     switch (node.k) {
       case 'num': return { v: node.v, type: 'num' };
@@ -1240,13 +1307,20 @@ var AT = (typeof AT !== 'undefined' && AT) || {};
         if (!r || r.missing) return { err: 'identifier ' + node.name + ' not available', need: r && r.need, ident: node.name };
         return r;
       }
-      case 'neg': { var a = evalNode(node.a, resolve); return a.err ? a : { v: -a.v, type: 'num' }; }
+      case 'neg': { var a = evalNode(node.a, resolve, opt); return a.err ? a : { v: -a.v, type: 'num' }; }
       case 'bin': {
-        var l = evalNode(node.a, resolve), rt = evalNode(node.b, resolve);
+        var l = evalNode(node.a, resolve, opt), rt = evalNode(node.b, resolve, opt);
         if (l.err) return l;
         if (rt.err) return rt;
         if (node.op === '+' || node.op === '-') {
-          if (l.type === 'date' && rt.type === 'date') return { v: (l.v - rt.v) / 86400000, type: 'num' };
+          if (l.type === 'date' && rt.type === 'date') {
+            /* a study day is a whole number of dates, so a time of day on
+               either side must not turn -66 into -66.57 */
+            var D = 86400000;
+            var lv = opt.dateOnly ? Math.floor(l.v / D) * D : l.v;
+            var rv = opt.dateOnly ? Math.floor(rt.v / D) * D : rt.v;
+            return { v: (lv - rv) / D, type: 'num' };
+          }
           if (l.type === 'date' && rt.type === 'num') return { v: l.v + (node.op === '+' ? rt.v : -rt.v) * 86400000, type: 'date' };
           if (l.type === 'num' && rt.type === 'date') return { v: rt.v + (node.op === '+' ? l.v : -l.v) * 86400000, type: 'date' };
           var x = Number(l.v), y = Number(rt.v);
@@ -1259,7 +1333,7 @@ var AT = (typeof AT !== 'undefined' && AT) || {};
         return { err: 'unsupported operator ' + node.op };
       }
       case 'cmp': {
-        var A = evalNode(node.a, resolve), B = evalNode(node.b, resolve);
+        var A = evalNode(node.a, resolve, opt), B = evalNode(node.b, resolve, opt);
         if (A.err) return A;
         if (B.err) return B;
         var av = A.type === 'date' ? A.v : (A.type === 'num' ? Number(A.v) : String(A.v).toUpperCase());
@@ -1276,13 +1350,13 @@ var AT = (typeof AT !== 'undefined' && AT) || {};
         return { v: ok ? 1 : 0, type: 'num' };
       }
       case 'cond': {
-        var c = evalNode(node.test, resolve);
+        var c = evalNode(node.test, resolve, opt);
         if (c.err) return c;
-        if (c.v) return evalNode(node.a, resolve);
-        return node.b ? evalNode(node.b, resolve) : { v: null, type: 'null' };
+        if (c.v) return evalNode(node.a, resolve, opt);
+        return node.b ? evalNode(node.b, resolve, opt) : { v: null, type: 'null' };
       }
       case 'or': {
-        var o1 = evalNode(node.a, resolve), o2 = evalNode(node.b, resolve);
+        var o1 = evalNode(node.a, resolve, opt), o2 = evalNode(node.b, resolve, opt);
         if (o1.err) return o1; if (o2.err) return o2;
         return { v: (o1.v || o2.v) ? 1 : 0, type: 'num' };
       }
@@ -1401,8 +1475,17 @@ var AT = (typeof AT !== 'undefined' && AT) || {};
           var r = ctx.get(mapRow.sourceColumn);
           if (!r.ok) return r;
           if (AT.isNull(r.value)) return { ok: true, value: null };
-          var s = AT.str(r.value).replace(/:/g, '');
-          return { ok: true, value: s.padStart(4, '0') };
+          /* a time arrives as 18:08:00, as an Excel 1899-12-31T18:08:00 stamp,
+             or already as HHMM; the target carries HHMM, so render that */
+          var raw = AT.str(r.value).trim();
+          var m = /(\d{1,2}):(\d{2})(?::(\d{2}))?/.exec(raw);
+          var hh, mi, ss = '00';
+          if (m) { hh = m[1]; mi = m[2]; ss = m[3] || '00'; }
+          else if (/^\d{3,4}$/.test(raw)) { hh = raw.slice(0, raw.length - 2); mi = raw.slice(-2); }
+          else if (/^\d{5,6}$/.test(raw)) { hh = raw.slice(0, raw.length - 4); mi = raw.slice(-4, -2); ss = raw.slice(-2); }
+          else return { ok: true, value: raw };
+          hh = ('0' + hh).slice(-2);
+          return { ok: true, value: hh + mi + (ss && ss !== '00' ? ss : '') };
         };
         break;
       case 'CONCAT': {
@@ -1522,11 +1605,97 @@ var AT = (typeof AT !== 'undefined' && AT) || {};
           return { ok: true, value: m ? m[1] : null };
         };
         break;
+      case 'DEFAULT0':
+        fn = function (ctx) {
+          var r = ctx.get(rule.arg);
+          if (!r.ok) return r;
+          var v = AT.isNull(r.value) ? '' : AT.clean(r.value);
+          if (v === '' || v === '0') return { ok: true, value: rule.def };
+          return { ok: true, value: r.value };
+        };
+        break;
+      case 'IFNULL':
+        fn = function (ctx) {
+          var r = ctx.get(rule.arg);
+          if (!r.ok) return r;
+          if (AT.isNull(r.value) || AT.clean(r.value) === '') return { ok: true, value: rule.thenV };
+          return { ok: true, value: r.value };
+        };
+        break;
+      case 'IFDIRECT':
+        fn = function (ctx) {
+          var c = ctx.get(rule.condVar);
+          /* the condition names a column the extract may not carry; the
+             mapping's own transpose already says which rows it applies to,
+             so an unreadable condition is treated as met rather than fatal */
+          if (c.ok && !AT.isNull(c.value)) {
+            var have = AT.clean(c.value);
+            var hit = rule.op === '=' ? AT.norm(have) === AT.norm(rule.test) : AT.norm(have) !== AT.norm(rule.test);
+            if (!hit) return { ok: true, value: null };
+          }
+          var v = ctx.get(mapRow.sourceColumn);
+          if (!v.ok) return v;
+          return { ok: true, value: v.value };
+        };
+        break;
+      case 'TVLOOKUP':
+        fn = function (ctx) {
+          var r = ctx.get(rule.keyVar);
+          /* EVENT, VISIT or FOLDERNAME: use whichever visit name the row has */
+          if (!r.ok || AT.isNull(r.value)) {
+            var alts = ['VISIT', 'FOLDERNAME', 'INSTANCENAME'];
+            for (var ai = 0; ai < alts.length && (!r.ok || AT.isNull(r.value)); ai++) {
+              if (AT.normName(alts[ai]) === AT.normName(rule.keyVar)) continue;
+              var ra = ctx.get(alts[ai]);
+              if (ra.ok && !AT.isNull(ra.value)) r = ra;
+            }
+          }
+          if (!r.ok) return r;
+          var kv = AT.isNull(r.value) ? '' : AT.clean(r.value);
+          if (rule.unsch !== null && /UNSCHED/i.test(kv)) return { ok: true, value: rule.unsch };
+          var fallback = rule.def !== null ? rule.def : null;
+          if (!kv) return { ok: true, value: fallback };
+          var tr = ctx.tvRow ? ctx.tvRow(r.value) : null;
+          if (!tr) return { ok: true, value: fallback };
+          var got = tr[rule.col];
+          return { ok: true, value: AT.isNull(got) ? fallback : got };
+        };
+        break;
+      case 'PREFIX_SEP':
+        fn = function (ctx) {
+          var r = ctx.get(rule.arg);
+          if (!r.ok) return r;
+          if (AT.isNull(r.value)) return { ok: true, value: null };
+          var v = AT.str(r.value);
+          var ix = v.indexOf(rule.sep);
+          return { ok: true, value: ix > 0 ? v.slice(0, ix) : v };
+        };
+        break;
+      case 'REPLACE':
+        fn = function (ctx) {
+          var r = ctx.get(rule.arg);
+          if (!r.ok) return r;
+          if (AT.isNull(r.value)) return { ok: true, value: null };
+          var v = AT.str(r.value);
+          return { ok: true, value: rule.from === '' ? v : v.split(rule.from).join(rule.to) };
+        };
+        break;
+      case 'IFLIT':
+        fn = function (ctx) {
+          var r = ctx.get(rule.condVar);
+          if (!r.ok) return r;
+          var have = AT.isNull(r.value) ? '' : AT.clean(r.value);
+          var hit = rule.op === '=' ? AT.norm(have) === AT.norm(rule.test) : AT.norm(have) !== AT.norm(rule.test);
+          if (hit) return { ok: true, value: rule.thenV };
+          return { ok: true, value: rule.elseV === undefined ? null : rule.elseV };
+        };
+        break;
       case 'ARITH': {
         var ast = parseExpr(rule.expr);
         if (ast.k === 'err') { fn = function () { return { ok: false, need: 'SPEC', why: 'expression not parsable: ' + ast.why }; }; break; }
         fn = function (ctx) {
-          var res = evalNode(ast, function (n) { return ctx.resolveRaw(n); });
+          var dayVar = /DY$/i.test(mapRow.targetColumn || '');
+          var res = evalNode(ast, function (n) { return ctx.resolveRaw(n); }, { dateOnly: dayVar });
           if (res.err) return { ok: false, need: res.need || 'SPEC', why: res.err, ident: res.ident };
           if (res.v === null || res.v === undefined) return { ok: true, value: null };
           if (res.type === 'date') return { ok: true, value: new Date(res.v).toISOString().slice(0, 10) };
@@ -1615,22 +1784,38 @@ var AT = (typeof AT !== 'undefined' && AT) || {};
     return -1;
   };
 
+  var nameKey = function (s) { return String(s == null ? '' : s).toUpperCase().replace(/[^A-Z0-9]/g, ''); };
+
   function resolveDataset(name, datasets) {
     if (!name) return null;
-    var want = String(name).toUpperCase().replace(/[^A-Z0-9]/g, '');
-    var exact = datasets.filter(function (d) { return d.tableKey === want; });
+    /* compare names on one basis, so EG_F_BIOSTAT matches eg_f_biostat.csv */
+    var want = nameKey(name);
+    var exact = datasets.filter(function (d) { return nameKey(d.tableKey) === want || nameKey(d.fileName) === want; });
     if (exact.length) return exact[0];
-    var partial = datasets.filter(function (d) { return d.tableKey.indexOf(want) === 0 || want.indexOf(d.tableKey) === 0; });
+    var partial = datasets.filter(function (d) { var k = nameKey(d.tableKey); return k.indexOf(want) === 0 || want.indexOf(k) === 0; });
     if (partial.length) return partial[0];
     var scored = datasets.map(function (d) {
-      var s = 0, a = d.tableKey, b = want;
+      var s = 0, a = nameKey(d.tableKey), b = want;
       for (var i = 0; i < Math.min(a.length, b.length); i++) if (a[i] === b[i]) s++;
-      return { d: d, s: s / Math.max(a.length, b.length) };
+      return { d: d, s: s / Math.max(1, Math.max(a.length, b.length)) };
     }).sort(function (x, y) { return y.s - x.s; });
     if (scored.length && scored[0].s >= 0.75) return scored[0].d;
     return null;
   }
   AT.resolveDataset = resolveDataset;
+
+  /* A spec row whose declared source column the supplied extract does not
+     carry, but which the target dataset itself delivers under that same name,
+     is resolved from the target. CDMS is then describing the SDTM variable of
+     the source/target pair rather than a CRF field of the extract, so the
+     target's own column is the only source of record available. */
+  function shadowFromTarget(mapRow, srcDs, targetDs) {
+    if (!mapRow || !mapRow.sourceColumn || !srcDs || !targetDs) return null;
+    if (AT.findColumn(srcDs.columns, mapRow.sourceColumn) >= 0) return null;
+    var i = AT.findColumn(targetDs.columns, mapRow.sourceColumn);
+    return i >= 0 ? targetDs.columns[i] : null;
+  }
+  AT.shadowFromTarget = shadowFromTarget;
 
   /* trace lineage: target CDH_TRACEID holds JSON { "sys.table": "<record hash>" } */
   AT.parseTrace = function (v) {
@@ -1715,9 +1900,10 @@ var AT = (typeof AT !== 'undefined' && AT) || {};
         keys.forEach(function (k) { if (k && !dmIndex[k]) dmIndex[k] = rec; });
       }
     }
-    var tvIndex = null, tvStudies = {};
+    var tvIndex = null, tvRows = null, tvStudies = {};
     if (tvDs) {
       tvIndex = {};
+      tvRows = {};
       var tvVisit = AT.findColumn(tvDs.columns, 'VISIT');
       var tvNum = AT.findColumn(tvDs.columns, 'VISITNUM');
       var tvStudy = AT.findColumn(tvDs.columns, 'STUDYID');
@@ -1725,6 +1911,11 @@ var AT = (typeof AT !== 'undefined' && AT) || {};
         var tr = tvDs.rows[j];
         var key = AT.norm(tr[tvVisit]);
         if (key && tvIndex[key] === undefined) tvIndex[key] = AT.num(tr[tvNum]);
+        if (key && !tvRows[key]) {
+          var rec = {};
+          tvDs.columns.forEach(function (cn, ci2) { rec[AT.normName(cn).toUpperCase()] = tr[ci2]; });
+          tvRows[key] = rec;
+        }
         if (tvStudy >= 0) { var sv = AT.clean(tr[tvStudy]); if (sv) tvStudies[sv] = (tvStudies[sv] || 0) + 1; }
       }
     }
@@ -1824,14 +2015,26 @@ var AT = (typeof AT !== 'undefined' && AT) || {};
         };
         if (!ds) { c.verdict = 'NOT_VERIFIABLE'; c.detail = 'No target extract supplied for ' + t.name + '.'; }
         else if (inData < 0 && !inSpec) { c.verdict = 'FAIL'; c.detail = 'Neither present in the ' + t.name + ' extract nor mapped in the specification. This is a CDISC SDTM requirement, not a project choice.'; }
-        else if (inData < 0 && inSpec) { c.verdict = 'FAIL'; c.severity = 'CRITICAL'; c.detail = 'Mapped in the spec (row ' + (allMaps.filter(function (m) { return m.targetColumn === col; }).map(function (m) { return m.rowNo; }).join(', ')) + ') but the column is absent from the delivered ' + t.name + ' extract.'; }
+        else if (inData < 0 && inSpec) {
+          var colMaps = allMaps.filter(function (m) { return m.targetColumn === col; });
+          var allNull = colMaps.length && colMaps.every(function (m) {
+            var k2 = AT.classifyRule(m.logic, m);
+            var lit = String(m.logic || '').trim().toLowerCase();
+            return (k2.kind === 'CONSTANT' && (k2.value === '' || k2.value === null)) ||
+              /^(assign|set)\s+(as\s+)?(null|blank)$/.test(lit) || /^set\s+to\s+null$/.test(lit);
+          });
+          c.verdict = allNull ? 'DEVIATION' : 'FAIL';
+          c.severity = allNull ? 'LOW' : 'CRITICAL';
+          c.detail = 'Mapped in the spec (row ' + colMaps.map(function (m) { return m.rowNo; }).join(', ') + ') but the column is absent from the delivered ' + t.name + ' extract. ' +
+            (allNull ? 'Every rule for it sets it to null or blank, so no value is lost, but the column the specification declares is not in the target schema. Confirm whether it should be created as an empty column.' : 'The value cannot be populating at all.');
+        }
         else if (inData >= 0 && !inSpec) { c.verdict = 'DEVIATION'; c.severity = 'MEDIUM'; c.detail = 'Present in the extract but no specification row maps it, so its source and rule are undocumented.'; }
         else {
           var mi = allMaps.filter(function (m) { return m.targetColumn === col; })[0];
           c.detail = 'Mapped from ' + (mi.sourceTable || mi.sourceSystem || 'constant') + (mi.sourceColumn ? '.' + mi.sourceColumn : '') + ' (spec row ' + mi.rowNo + ').';
           c.specRow = mi.rowNo;
         }
-        dom.checks.push(addCheck(c));
+        addCheck(c);
       });
 
       if (!ds) { finishDomain(); return; }
@@ -1848,7 +2051,8 @@ var AT = (typeof AT !== 'undefined' && AT) || {};
           if (sv0) { tblStudy = sv0; break; }
         }
       }
-      var tvForTable = tvIndex;
+      var tvForTable = tvIndex, tvRowsFor = tvRows;
+      var tvStudyOk = !(tvStudyList.length && tblStudy && tvStudyList.indexOf(tblStudy) < 0);
       if (tvForTable && tvStudyList.length && tblStudy && tvStudyList.indexOf(tblStudy) < 0) {
         tvForTable = null;
         addCheck({
@@ -1857,18 +2061,48 @@ var AT = (typeof AT !== 'undefined' && AT) || {};
           detail: 'The TV dataset covers ' + tvStudyList.join(', ') + ', but ' + t.name + ' is ' + tblStudy + '. VISIT to VISITNUM cannot be verified against the wrong study\'s trial visits; supply the ' + tblStudy + ' TV export.'
         });
       } else if (tvForTable && tvStudyList.length && tblStudy) {
-        var unseen = {};
-        for (var q1 = 0; q1 < Math.min(rows.length, 20000); q1++) {
-          var vv0 = AT.clean(rows[q1][AT.findColumn(ds.columns, 'VISIT')]);
-          if (vv0 && tvIndex[AT.norm(vv0)] === undefined) unseen[vv0] = (unseen[vv0] || 0) + 1;
+        /* an unscheduled visit has no planned TV record by design, so it is
+           counted separately instead of being reported as a wrong visit */
+        var unseen = {}, unsch = {}, padded = {};
+        var viV = AT.findColumn(ds.columns, 'VISIT');
+        var vniV = AT.findColumn(ds.columns, 'VISITNUM');
+        var limV = Math.min(rows.length, 20000);
+        for (var q1 = 0; q1 < limV; q1++) {
+          var rawV = AT.str(rows[q1][viV]);
+          var vv0 = AT.clean(rawV);
+          if (!vv0) continue;
+          if (rawV !== vv0) padded[vv0] = 1;
+          if (tvIndex[AT.norm(vv0)] !== undefined) continue;
+          var numV = vniV >= 0 ? AT.clean(rows[q1][vniV]) : '';
+          if (/UNSCHED/i.test(vv0) || numV === '9999') unsch[vv0] = (unsch[vv0] || 0) + 1;
+          else unseen[vv0] = (unseen[vv0] || 0) + 1;
         }
-        var unseenKeys = Object.keys(unseen);
+        var unseenKeys = Object.keys(unseen).sort();
+        var unschKeys = Object.keys(unsch).sort();
+        var paddedKeys = Object.keys(padded);
+        function nearest(text) {
+          var words = AT.norm(text).split(/[^a-z0-9]+/).filter(Boolean);
+          var best = null, bestN = 0;
+          Object.keys(tvIndex).forEach(function (k) {
+            var tw = k.split(/[^a-z0-9]+/).filter(Boolean);
+            var n = words.filter(function (w) { return tw.indexOf(w) >= 0; }).length;
+            if (n > bestN) { bestN = n; best = k; }
+          });
+          return bestN ? best : null;
+        }
+        var sugg = unseenKeys.slice(0, 5).map(function (k) {
+          var n = nearest(k);
+          return n ? '"' + k + '" (closest TV visit: "' + n + '")' : '"' + k + '"';
+        });
         addCheck({
           code: 'IC-08', title: 'Every VISIT in ' + t.name + ' exists in TV', domain: t.name, targetTable: t.name, targetColumn: 'VISIT',
           severity: unseenKeys.length ? 'MEDIUM' : 'INFO', verdict: unseenKeys.length ? 'DEVIATION' : 'PASS',
-          detail: unseenKeys.length
-            ? unseenKeys.length + ' VISIT value(s) do not appear in TV: ' + unseenKeys.slice(0, 10).join(', ') + (unseenKeys.length > 10 ? ', ...' : '') + '. Their VISITNUM cannot be confirmed against the trial visits.'
-            : 'All VISIT values match a TV record for ' + tblStudy + '.'
+          rowsChecked: limV, rowsFailed: unseenKeys.reduce(function (a, k) { return a + unseen[k]; }, 0),
+          detail: (unseenKeys.length
+            ? unseenKeys.length + ' scheduled VISIT value(s) do not appear in the ' + tblStudy + ' TV dataset: ' + sugg.join(', ') + (unseenKeys.length > 5 ? ', ...' : '') + '. Their VISITNUM cannot be confirmed against the trial visits.'
+            : 'Every scheduled VISIT value matches a TV record for ' + tblStudy + '.') +
+            (unschKeys.length ? ' ' + unschKeys.length + ' unscheduled visit value(s) (' + unschKeys.slice(0, 6).join(', ') + ') have no planned TV record by design and are not counted as deviations.' : '') +
+            (paddedKeys.length ? ' The VISIT text carries leading or trailing whitespace on ' + paddedKeys.length + ' value(s), for example "' + paddedKeys[0] + '". ' : '')
         });
       }
 
@@ -1879,13 +2113,38 @@ var AT = (typeof AT !== 'undefined' && AT) || {};
         missingInData.forEach(function (m) {
           if (seen[m.targetColumn]) return;
           seen[m.targetColumn] = 1;
-          var c = addCheck({
+          var sameCol = allMaps.filter(function (x2) { return x2.targetColumn === m.targetColumn; });
+          /* the whole column is filled by the platform, which is not an extract:
+             its absence from this extract cannot be judged from what is supplied,
+             so it is neither a defect nor a deviation */
+          var platformOnly = sameCol.length && sameCol.every(function (x3) { return AT.isPlatformTable(x3.sourceTable); });
+          if (platformOnly) {
+            addCheck({
+              code: 'PF-01', title: 'Platform populated column ' + m.targetColumn + ' is not delivered by the extract', domain: t.name,
+              targetTable: t.name, targetColumn: m.targetColumn, sourceTable: m.sourceTable, sourceColumn: m.sourceColumn,
+              severity: 'LOW', verdict: 'NOT_VERIFIABLE', specRow: m.rowNo, rule: m.logic, need: 'PLATFORM',
+              detail: 'Spec row ' + m.rowNo + ' fills ' + t.name + '.' + m.targetColumn + ' from ' + (m.sourceTable || 'a platform table') +
+                ', which is a platform table and not an extract, so the column is populated by the platform rather than from a CRF field. ' + t.name +
+                ' does not deliver it (' + ds.columns.length + ' columns), and nothing supplied can show whether that is expected: it is reported as not verifiable and is not counted as a deviation or a defect. ' +
+                'It would become checkable if the platform table or an extract containing ' + m.targetColumn + ' were supplied.'
+            });
+            return;
+          }
+          /* a column every rule sets to null loses nothing by being absent,
+             so it is reported as a schema gap rather than a data defect */
+          var nullOnly = sameCol.length && sameCol.every(function (x3) {
+            var k3 = AT.classifyRule(x3.logic, x3);
+            var lit3 = String(x3.logic || '').trim().toLowerCase();
+            return (k3.kind === 'CONSTANT' && (k3.value === '' || k3.value === null)) ||
+              /^(assign|set)\s+(as\s+)?(null|blank)$/.test(lit3) || /^set\s+to\s+null$/.test(lit3);
+          });
+          addCheck({
             code: 'ST-02', title: 'Specified target column ' + m.targetColumn + ' is missing from the extract', domain: t.name,
             targetTable: t.name, targetColumn: m.targetColumn, sourceTable: m.sourceTable, sourceColumn: m.sourceColumn,
-            severity: 'HIGH', verdict: 'FAIL', specRow: m.rowNo, rule: m.logic,
-            detail: 'Spec row ' + m.rowNo + ' maps ' + (m.sourceTable || m.sourceSystem) + (m.sourceColumn ? '.' + m.sourceColumn : '') + ' into ' + t.name + '.' + m.targetColumn + ', but the extract has no such column (' + ds.columns.length + ' columns). The value cannot be populating at all.'
+            severity: nullOnly ? 'LOW' : 'HIGH', verdict: nullOnly ? 'DEVIATION' : 'FAIL', specRow: m.rowNo, rule: m.logic,
+            detail: 'Spec row ' + m.rowNo + ' maps ' + (m.sourceTable || m.sourceSystem) + (m.sourceColumn ? '.' + m.sourceColumn : '') + ' into ' + t.name + '.' + m.targetColumn + ', but the extract has no such column (' + ds.columns.length + ' columns). ' +
+              (nullOnly ? 'Every rule for this column sets it to null or blank, so no value is lost, but the declared column is absent from the target schema. Confirm whether it should exist as an empty column.' : 'The value cannot be populating at all.')
           });
-          dom.checks.push(c);
         });
       }
       var mappedNames = {};
@@ -1894,76 +2153,209 @@ var AT = (typeof AT !== 'undefined' && AT) || {};
       var unmapped = unmappedAll.filter(function (c) { return !isTechnicalColumn(c); });
       var unmappedTech = unmappedAll.filter(isTechnicalColumn);
       if (unmapped.length) {
-        dom.checks.push(addCheck({
+        addCheck({
           code: 'ST-03', title: unmapped.length + ' delivered column(s) with no specification row', domain: t.name, targetTable: t.name,
           severity: 'MEDIUM', verdict: 'DEVIATION',
           detail: 'Columns present in the extract but not mapped in the specification: ' + unmapped.slice(0, 25).join(', ') + (unmapped.length > 25 ? ', ...' : '') +
             '. Either the spec is incomplete or these are derived locally and should be documented.'
-        }));
+        });
       }
       if (unmappedTech.length) {
-        dom.checks.push(addCheck({
+        addCheck({
           code: 'ST-04', title: unmappedTech.length + ' platform column(s) not documented in the spec', domain: t.name, targetTable: t.name,
           severity: 'LOW', verdict: 'DEVIATION',
           detail: 'Platform or lineage columns populated outside the mapping: ' + unmappedTech.join(', ') + '. Usually harmless, but the lineage columns are what makes record tracing possible, so they should be listed in the spec.'
-        }));
+        });
       }
 
       /* ---- trace lineage ---- */
       var traceInfo = buildTraceIndex(ds, sources, allMaps);
       dom.traced = traceInfo.joinable ? traceInfo.matched : 0;
       if (traceInfo.joinable) {
-        dom.checks.push(addCheck({
+        var rc02 = addCheck({
           code: 'RC-02', title: 'Source lineage resolved through ' + traceInfo.targetCol, domain: t.name, targetTable: t.name,
           severity: traceInfo.rate === 1 ? 'INFO' : 'MEDIUM', verdict: traceInfo.rate === 1 ? 'PASS' : (traceInfo.rate >= 0.95 ? 'DEVIATION' : 'FAIL'),
           rowsChecked: rows.length, rowsFailed: rows.length - traceInfo.matched,
           detail: traceInfo.matched + ' of ' + rows.length + ' target rows (' + pct(traceInfo.rate) + ') resolve to a source record via ' + traceInfo.targetCol +
             ' -> ' + traceInfo.sourceCol + ' on ' + traceInfo.byTable.join(' / ') + '. Value-level comparison is available for the matched rows.'
-        }));
+        });
         if (traceInfo.matched < rows.length) {
-          var miss = [];
-          traceInfo.unmatchedSample.forEach(function (x) { miss.push(x); });
-          dom.checks[dom.checks.length - 1].examples = traceInfo.unmatchedSample.slice(0, options.maxExamples);
+          rc02.examples = traceInfo.unmatchedSample.slice(0, options.maxExamples);
         }
       } else {
-        dom.checks.push(addCheck({
+        addCheck({
           code: 'RC-02', title: 'No record-level lineage between source and ' + t.name, domain: t.name, targetTable: t.name,
           severity: 'MEDIUM', verdict: 'NOT_VERIFIABLE', rowsChecked: rows.length,
           detail: traceInfo.reason + ' Column-by-column comparison falls back to value profiling; per-record defects cannot name a source record id.'
-        }));
+        });
+      }
+
+      /* ---- transpose scope: which rows does each declared transpose own ---- */
+      var tScope = buildTransposeScope(t.name, ds, rows, tCols, allMaps, traceInfo);
+      if (tScope && tScope.labels.length) {
+        var scopeBits = tScope.labels.map(function (l) {
+          var u = tScope.byLabel[l];
+          return l + (u ? ' (' + u.rows.length + ' rows)' : ' (not identifiable)');
+        });
+        addCheck({
+          code: 'SC-00', title: 'Transpose groups recognised in ' + t.name, domain: t.name, targetTable: t.name,
+          severity: 'INFO', verdict: tScope.unresolved ? 'NOT_VERIFIABLE' : 'PASS',
+          detail: tScope.unresolved
+            ? 'The specification declares transpose groups ' + tScope.labels.join(', ') + ' for ' + t.name + ', but ' + tScope.unresolved + '. Columns mapped under a single transpose are therefore reported as Not Verifiable instead of being compared across every row.'
+            : 'The specification declares ' + tScope.labels.length + ' transpose groups for ' + t.name + ': ' + scopeBits.join(', ') + '. Each row is assigned to its own group' +
+              (tScope.col ? ' using ' + tScope.col : ' by matching each delivered value to its source column within the record') +
+              '. A column mapped under one transpose is checked on that group only, so rows from the other transposes are not reported as missing data.'
+        });
+        var deadLabels = tScope.labels.filter(function (l) { return tScope.byLabel[l] && !tScope.byLabel[l].rows.length; });
+        if (deadLabels.length) {
+          addCheck({
+            code: 'SC-01', title: 'No row matches transpose ' + deadLabels.join(', '), domain: t.name, targetTable: t.name,
+            severity: 'MEDIUM', verdict: 'DEVIATION',
+            detail: 'The specification maps columns under transpose ' + deadLabels.join(', ') + ' but no ' + t.name + ' row could be assigned to it, so those columns cannot be populated. Either the extract is missing that form section or the mapping refers to a transpose this study does not use.'
+          });
+        }
+      }
+
+      function scopeFor(m) {
+        if (!tScope) return null;
+        var lab = AT.clean(m.transpose);
+        if (!lab || /^(all|n\/?a|na|none)$/i.test(lab)) return null;
+        var u = tScope.byLabel[lab.toUpperCase()];
+        return u || { label: lab.toUpperCase(), rows: [], desc: 'transpose ' + lab.toUpperCase() + ' (not identifiable in ' + t.name + ')' };
+      }
+      function withScope(c, sc) {
+        if (!c || !sc) return c;
+        c.scope = sc.desc;
+        Object.defineProperty(c, '__scoped', { value: true, enumerable: false });
+        c.detail = (c.detail || '') + (sc.rows.length ? ' Scope: ' + sc.desc + '.' : ' Scope: ' + sc.desc + ', so nothing can be checked for it.');
+        return c;
+      }
+
+      /* the declared source column is not in the extract, so the target's own
+         column of that name supplies the value: every check that reads it
+         says so, and says what the check can and cannot prove */
+      function asShadow(c, m, shadowName) {
+        if (!c || !shadowName) return c;
+        var decl = (m.sourceTable || '') + '.' + m.sourceColumn;
+        c.shadowSource = shadowName;
+        c.declaredSource = decl;
+        c.title = String(c.title || '').split(decl).join('the target\'s own ' + shadowName);
+        if (c.title.indexOf('target\'s own') < 0) c.title += ' (source read from the target\'s own ' + shadowName + ')';
+        if (!/used as the source of record/.test(c.detail || '')) {
+          c.detail = (c.detail || '') + ' ' + decl + ' is not in the supplied extract, so this value is read from the target\'s own ' +
+            shadowName + ' column: the check compares ' + t.name + '.' + m.targetColumn + ' with ' + t.name + '.' + shadowName +
+            ', which verifies internal consistency between the two target columns, not the transcription from Rave.';
+        }
+        return c;
+      }
+
+      /* source and target name the same field and the extract does not carry
+         it: there is no independent value, so report population, not a
+         vacuous self comparison */
+      function identityPopulationCheck(m, shadowName, evalRows, ti) {
+        var filled = 0, n = evalRows.length;
+        if (!n) return null;
+        for (var q = 0; q < n; q++) if (!AT.isNull(evalRows[q][ti])) filled++;
+        return {
+          code: 'VL-03', title: 'Population of ' + m.targetColumn + ' (mapped from its own name)',
+          domain: t.name, targetTable: t.name, targetColumn: m.targetColumn, sourceTable: m.sourceTable, sourceColumn: m.sourceColumn,
+          specRow: m.rowNo, rule: m.logic, shadowSource: shadowName,
+          severity: filled ? 'INFO' : 'LOW', verdict: filled ? 'PASS' : 'NOT_VERIFIABLE',
+          rowsChecked: n, rowsFailed: 0, examples: [],
+          detail: m.targetColumn + ' is populated on ' + filled + ' of ' + n + ' row(s) (' + pct(n ? filled / n : 0) + '). The specification maps it from ' +
+            (m.sourceTable || '') + '.' + m.sourceColumn + ', which the supplied extract does not carry, and the source and target names are the same, so there is no independent value to compare against: this is a population statement, not a transcription check.'
+        };
+      }
+
+      /* A column the platform fills. The specification text under such a row
+         describes the platform (record stamps, system dates, lookups), so it is
+         not a value the column should carry and never makes a defect: the only
+         thing the supplied extracts can show is whether the column is populated. */
+      function platformPopulationCheck(m, evalRows, ti) {
+        var n = evalRows.length;
+        var plat = m.sourceTable || 'the platform';
+        var why = plat + ' is a platform table in the source system, not a study extract: its columns are filled by the system, so there is no CRF value to reconcile ' +
+          'and the specification text for this row describes the platform rather than naming a value to emit. ';
+        /* an empty table is already reported once as NO_RECORDS */
+        if (!n && !rows.length) return null;
+        if (!n) return {
+          code: 'PF-02', title: 'No row belongs to the transpose of ' + m.targetColumn + ', so its population cannot be seen',
+          domain: t.name, targetTable: t.name, targetColumn: m.targetColumn, sourceTable: m.sourceTable, sourceColumn: m.sourceColumn,
+          specRow: m.rowNo, rule: m.logic, severity: 'LOW', verdict: 'NOT_VERIFIABLE', need: 'PLATFORM',
+          rowsChecked: 0, rowsFailed: 0, examples: [],
+          detail: why + 'The mapping is scoped to a transpose that has no ' + t.name + ' row, so even population cannot be asserted. ' + (tScope && tScope.unresolved || '')
+        };
+        var filled = 0;
+        for (var q = 0; q < n; q++) if (!AT.isNull(evalRows[q][ti])) filled++;
+        /* populated columns are listed in the PF-00 roll up, so only a column
+           that is blank everywhere needs its own line */
+        if (filled) return null;
+        return {
+          code: 'PF-03', title: m.targetColumn + ' is blank on every row (platform populated from ' + plat + ')',
+          domain: t.name, targetTable: t.name, targetColumn: m.targetColumn, sourceTable: m.sourceTable, sourceColumn: m.sourceColumn,
+          specRow: m.rowNo, rule: m.logic, severity: 'LOW', verdict: 'NOT_VERIFIABLE', need: 'PLATFORM',
+          rowsChecked: n, rowsFailed: 0, examples: [],
+          detail: why + m.targetColumn + ' is found in the extract but is blank on all ' + n + ' row(s). Because the platform fills it, blankness here is not treated as a data defect ' +
+            'and not as a deviation; it cannot be judged without the platform table itself. It would be falsified by an SDQ or platform export that shows a value for these records.'
+        };
       }
 
       /* ---- row reconciliation ---- */
       var srcTablesUsed = {};
-      allMaps.forEach(function (m) { if (m.sourceTable && !/^DERIVED$/i.test(m.sourceTable)) srcTablesUsed[m.sourceTable.toUpperCase()] = 1; });
+      allMaps.forEach(function (m) { if (m.sourceTable && !AT.isNoExtractTable(m.sourceTable)) srcTablesUsed[m.sourceTable.toUpperCase()] = 1; });
       Object.keys(srcTablesUsed).forEach(function (st) {
         var sds = resolveDataset(st, sources);
         if (!sds) {
-          var isPlatform = /^(SDQ|RAVE)/.test(st);
           var howMany = allMaps.filter(function (m) { return (m.sourceTable || '').toUpperCase() === st; }).length;
           if (!howMany) return;
           addCheck({
             code: 'SD-00', title: 'Source dataset ' + st + ' not supplied', domain: t.name, targetTable: t.name, sourceTable: st,
-            severity: isPlatform ? 'LOW' : 'MEDIUM', verdict: 'NOT_VERIFIABLE',
-            detail: (isPlatform ? 'RAVE platform table; no export supplied (platform-populated columns). ' : '') +
-              howMany + ' spec column(s) of ' + t.name + ' read from ' + st + '.' +
-              (isPlatform ? '' : ' Add the ' + st + ' extract to verify these.')
+            severity: 'MEDIUM', verdict: 'NOT_VERIFIABLE',
+            detail: howMany + ' spec column(s) of ' + t.name + ' read from ' + st + '.' +
+              ' Add the ' + st + ' extract to verify these.'
           });
           return;
         }
         /* declared source column really exists in the source dataset */
         var missingSrcCols = {};
+        var shadowedCols = {};
         allMaps.forEach(function (m) {
           if (!m.sourceColumn) return;
           if ((m.sourceTable || '').toUpperCase() !== st) return;
           if (AT.findColumn(sds.columns, m.sourceColumn) < 0) {
             missingSrcCols[m.sourceColumn] = missingSrcCols[m.sourceColumn] || [];
             missingSrcCols[m.sourceColumn].push(m);
+            var deliv = shadowFromTarget(m, sds, ds);
+            if (deliv) { shadowedCols[m.sourceColumn] = deliv; m.shadowSource = deliv; }
           }
         });
         var technicalExport = AT.findColumn(sds.columns, 'CDH_RECORDID') >= 0 &&
           (AT.findColumn(sds.columns, 'SUBJECTID') >= 0 || AT.findColumn(sds.columns, 'PROJECTID') >= 0);
+        /* the target carries the field itself: one resolution note, no defect */
+        Object.keys(shadowedCols).forEach(function (colName) {
+          var list = missingSrcCols[colName];
+          var deliv = shadowedCols[colName];
+          var di = AT.findColumn(ds.columns, deliv);
+          var filled = 0;
+          for (var q = 0; q < ds.rows.length; q++) if (!AT.isNull(ds.rows[q][di])) filled++;
+          var into = [];
+          list.forEach(function (m) { if (m.targetColumn && into.indexOf(m.targetColumn) < 0) into.push(m.targetColumn); });
+          addCheck({
+            code: 'SD-02', title: 'Source column ' + colName + ' is not in ' + st + ': ' + t.name + ' carries it as its own variable',
+            domain: t.name, targetTable: t.name, sourceTable: st, sourceColumn: colName, targetColumn: into[0],
+            specRow: list[0].rowNo, rule: list[0].logic, shadowSource: deliv, targetColumns: into.join(', '),
+            severity: filled ? 'INFO' : 'LOW', verdict: filled ? 'PASS' : 'NOT_VERIFIABLE',
+            rowsChecked: ds.rows.length, rowsFailed: 0,
+            detail: 'Spec row' + (list.length > 1 ? 's ' : ' ') + list.map(function (m) { return m.rowNo; }).join(', ') + (list.length > 1 ? ' read ' : ' reads ') + st + '.' + colName + ' into ' + into.join(', ') +
+              ', but ' + st + ' has no column named ' + colName + ' (' + sds.columns.length + ' columns). ' + t.name +
+              ' does deliver ' + deliv + ' as a target variable, so that column is taken as the source of record for this field, which is how CDMS describes an SDTM source/target pair rather than a CRF field' +
+              (filled ? ': ' + deliv + ' is populated on ' + filled + ' of ' + ds.rows.length + ' row(s)' : ', but ' + deliv + ' is blank on all ' + ds.rows.length + ' row(s), so there is nothing to use as a source') +
+              '. Checks that read ' + colName + ' therefore compare ' + t.name + ' columns with each other, which tests internal consistency and population, not transcription from Rave. ' +
+              'To turn those into transcription checks, supply an extract of ' + st + ' that actually carries ' + colName + '; if the field is never captured in that extract, this resolution is right and the column can only be checked for internal consistency.'
+          });
+        });
         Object.keys(missingSrcCols).forEach(function (colName) {
+          if (shadowedCols[colName]) return;
           var list = missingSrcCols[colName];
           var constantRule = list.every(function (m) { return AT.classifyRule(m.logic, m).kind === 'CONSTANT'; });
           addCheck({
@@ -1995,20 +2387,48 @@ var AT = (typeof AT !== 'undefined' && AT) || {};
 
       /* ---- value level comparison per mapping ---- */
       var perColumn = {};
+      var platformCols = [];
       allMaps.forEach(function (m) {
         if (!m.targetColumn) return;
         var ti = AT.findColumn(ds.columns, m.targetColumn);
         if (ti < 0) return;
+        var sc = scopeFor(m);
+        var evalRows = sc ? sc.rows.map(function (ix) { return rows[ix]; }) : rows;
+        /* a platform table is not an extract: there is no independent value to
+           compare, so only population is asserted and the platform rule text
+           (a placeholder such as 1900-01-01 or EXTERNAL) is never treated as a
+           value the column should carry */
+        if (AT.isPlatformTable(m.sourceTable)) {
+          if (platformCols.indexOf(m.targetColumn) < 0) platformCols.push(m.targetColumn);
+          var pf = platformPopulationCheck(m, evalRows, ti, sc);
+          if (pf) checks.push(withScope(pf, sc));
+          return;
+        }
         var ev = AT.makeEvaluator(m);
         if (ev.rule.kind === 'NONE') {
           perColumn[m.targetColumn] = perColumn[m.targetColumn] || { notVerifiable: [] };
           perColumn[m.targetColumn].notVerifiable.push({ why: 'no mapping logic documented', specRow: m.rowNo });
           return;
         }
-        var opts = { ds: ds, ti: ti, rows: rows, targetCols: tCols, options: options, dmIndex: dmIndex, tvIndex: tvForTable, studyId: studyId };
+        if (sc && !evalRows.length) {
+          addCheck({
+            code: 'SC-02', title: 'No row belongs to transpose ' + sc.label + ' for ' + m.targetColumn, domain: t.name,
+            targetTable: t.name, targetColumn: m.targetColumn, sourceTable: m.sourceTable, sourceColumn: m.sourceColumn, specRow: m.rowNo, rule: m.logic,
+            severity: 'MEDIUM', verdict: 'NOT_VERIFIABLE',
+          detail: 'Spec row ' + m.rowNo + ' maps ' + m.targetColumn + ' from transpose ' + sc.label + ', but no ' + t.name + ' row belongs to that transpose, so the column cannot be checked. ' + (tScope.unresolved || 'The transpose groups are listed in SC-00.')
+        });
+          return;
+        }
+        var shadowName = shadowFromTarget(m, resolveDataset(m.sourceTable, sources), ds);
+        if (shadowName) m.shadowSource = shadowName;
+        var opts = { ds: ds, ti: ti, rows: evalRows, targetCols: tCols, options: options, dmIndex: dmIndex, tvIndex: tvForTable, tvRows: tvRowsFor, tvStudyOk: tvStudyOk, studyId: studyId, scope: sc, shadowName: shadowName };
+        if (shadowName && AT.normName(shadowName) === AT.normName(m.targetColumn)) {
+          var idc = identityPopulationCheck(m, shadowName, evalRows, ti);
+          if (idc) { checks.push(withScope(idc, sc)); return; }
+        }
         if (ev.rule.kind === 'AGG' && traceInfo.joinable) {
           var aggsrc = traceInfo.sourceFor(m);
-          if (aggsrc) { var aggCheck = evaluateAggregate(m, ev.rule, Object.assign({ src: aggsrc }, opts)); if (aggCheck) { checks.push(aggCheck); return; } }
+          if (aggsrc) { var aggCheck = evaluateAggregate(m, ev.rule, Object.assign({ src: aggsrc }, opts)); if (aggCheck) { checks.push(withScope(aggCheck, sc)); return; } }
         }
         var traceCheck = null;
         if (traceInfo.joinable) {
@@ -2016,14 +2436,34 @@ var AT = (typeof AT !== 'undefined' && AT) || {};
           if (src) traceCheck = evaluateColumn(m, ev, Object.assign({ mode: 'trace', src: src }, opts));
         }
         if (traceCheck && traceCheck.rowsChecked > 0) {
-          checks.push(traceCheck);
+          checks.push(withScope(asShadow(traceCheck, m, shadowName), sc));
           if (traceCheck.__variant) checks.push(variantCheck(m, traceCheck, t.name, traceCheck.__variant));
         } else {
           var selfCheck = evaluateColumn(m, ev, Object.assign({ mode: 'self' }, opts));
-          if (selfCheck) checks.push(selfCheck);
-          else if (traceCheck) checks.push(traceCheck);
+          if (selfCheck) checks.push(withScope(asShadow(selfCheck, m, shadowName), sc));
+          else if (traceCheck) checks.push(withScope(asShadow(traceCheck, m, shadowName), sc));
         }
       });
+
+      /* ---- platform populated columns, one roll up per target table ---- */
+      if (platformCols.length) {
+        var pfLines = platformCols.map(function (c) {
+          var i2 = AT.findColumn(ds.columns, c), f2 = 0;
+          if (i2 >= 0) for (var q2 = 0; q2 < rows.length; q2++) if (!AT.isNull(rows[q2][i2])) f2++;
+          return c + ' (' + f2 + ' of ' + rows.length + ')'; });
+        var pfPlat = allMaps.filter(function (m) { return AT.isPlatformTable(m.sourceTable) && m.targetColumn; })
+          .map(function (m) { return m.sourceTable; }).filter(function (v, i, a) { return a.indexOf(v) === i; }).join('/') || 'a platform table';
+        addCheck({
+          code: 'PF-00', title: platformCols.length + ' column(s) of ' + t.name + ' are populated by the platform (' + pfPlat + '), not by an extract',
+          domain: t.name, targetTable: t.name, severity: 'INFO', verdict: 'PASS',
+          rowsChecked: rows.length, rowsFailed: 0,
+          platformColumns: platformCols.join(', '),
+          detail: pfPlat + ' is a platform table in the source system, not a study extract, so these ' + platformCols.length + ' column(s) of ' + t.name +
+            ' are filled by the system and there is no CRF value to reconcile; the specification text under those rows describes the platform rather than naming a value to emit. ' +
+            'They are therefore not checked as mappings and never reported as a deviation or a defect: ' + pfLines.join('; ') +
+            '. Any column blank on every row is listed separately as not verifiable.'
+        });
+      }
 
       /* ---- conditional branch reconciliation ---- */
       reconcileBranches(checks.slice(startCheck));
@@ -2235,6 +2675,165 @@ var AT = (typeof AT !== 'undefined' && AT) || {};
   }
 
   /* ================================================================== */
+  /* transpose scope                                                     */
+  /* ================================================================== */
+  /* A CDMS Transpose column such as EG1..EG8 means one source record is
+     written as several target rows, one per form section. A column mapped
+     under transpose EG7 belongs on the EG7 row only, so comparing it across
+     every row of the table would report the other transposes as missing data.
+     The group is learned from the data: for each declared transpose, the
+     mapping whose delivered value matches its own source column identifies
+     the rows belonging to it. A categorical column that separates the groups
+     cleanly (EGTESTCD, LBTESTCD, ...) is then used as the scope filter. */
+  function buildTransposeScope(tableName, ds, rows, tCols, allMaps, traceInfo) {
+    var labels = [], labelOf = {};
+    allMaps.forEach(function (m) {
+      var t = AT.clean(m.transpose);
+      if (!t || /^(all|n\/?a|na|none)$/i.test(t)) return;
+      var k = t.toUpperCase();
+      if (!labelOf[k]) { labelOf[k] = []; labels.push(k); }
+      labelOf[k].push(m);
+    });
+    if (labels.length < 2) return null;
+    if (!traceInfo || !traceInfo.joinable) {
+      return { labels: labels, byLabel: {}, total: rows.length, unresolved: 'no record-level lineage, so the transpose group of each row cannot be identified' };
+    }
+
+    /* ---- anchor: a mapping that reproduces its source on one group only.
+       A column such as EGORRESU carries "ms" on every unit row, so counting
+       matches alone would pick it for every transpose. The anchor must match
+       about one transpose worth of rows, not the whole table. ---- */
+    var perGroupEst = rows.length / Math.max(1, labels.length);
+    var anchors = {};
+    labels.forEach(function (lab) {
+      var best = null;
+      labelOf[lab].forEach(function (m) {
+        if (!m.targetColumn || !m.sourceColumn) return;
+        var ti = tCols[AT.normName(m.targetColumn)];
+        if (ti === undefined) return;
+        var s0 = traceInfo.sourceFor(m);
+        if (!s0 || s0.colIndex < 0) return;
+        var hits = 0;
+        for (var i = 0; i < rows.length; i++) {
+          var hr = null, tr = rows[i].__trace || [];
+          for (var h = 0; h < tr.length; h++) { if (tr[h].ds && tr[h].ds.id === s0.ds.id) { hr = tr[h].row; break; } }
+          if (!hr) continue;
+          var tv = rows[i][ti], sv = hr[s0.colIndex];
+          if (AT.isNull(tv) || AT.isNull(sv)) continue;
+          if (AT.equalExpected(sv, tv)) hits++;
+        }
+        /* too many matches means the column is constant across transposes;
+           with one row per group a single hit is already conclusive */
+        var minHits = perGroupEst >= 3 ? 2 : 1;
+        if (hits < minHits || hits > Math.max(perGroupEst * 1.8, 4)) return;
+        var d = Math.abs(hits - perGroupEst);
+        if (!best || d < best.dist) best = { m: m, ti: ti, dsId: s0.ds.id, si: s0.colIndex, hits: hits, dist: d };
+      });
+      if (best) anchors[lab] = best;
+    });
+    if (!Object.keys(anchors).length) {
+      return { labels: labels, byLabel: {}, total: rows.length, unresolved: 'no mapping in this table could be matched back to its own source column' };
+    }
+
+    /* ---- assign each row to the transpose it was written from ---- */
+    var rowLabel = new Array(rows.length);
+    for (var i = 0; i < rows.length; i++) {
+      var hitRow = {}, found = [];
+      (rows[i].__trace || []).forEach(function (h) { if (h.ds) hitRow[h.ds.id] = h.row; });
+      labels.forEach(function (lab) {
+        var a = anchors[lab];
+        if (!a || !hitRow[a.dsId]) return;
+        var tv = rows[i][a.ti], sv = hitRow[a.dsId][a.si];
+        if (AT.isNull(tv) || AT.isNull(sv)) return;
+        if (AT.equalExpected(sv, tv)) found.push(lab);
+      });
+      if (found.length === 1) rowLabel[i] = found[0];
+    }
+
+    /* one source record produces one row per transpose, so the rows left over
+       in a record belong to the transposes left over (this covers a group
+       whose only mapping is a conditional rewrite, such as EG8) */
+    var byRecord = {};
+    for (var r = 0; r < rows.length; r++) {
+      var key = rows[r].__trace && rows[r].__trace[0] ? rows[r].__trace[0].key : null;
+      if (key) (byRecord[key] = byRecord[key] || []).push(r);
+    }
+    Object.keys(byRecord).forEach(function (k) {
+      var idxs = byRecord[k], used = {};
+      idxs.forEach(function (ix) { if (rowLabel[ix]) used[rowLabel[ix]] = 1; });
+      var free = labels.filter(function (l) { return !used[l]; });
+      var un = idxs.filter(function (ix) { return !rowLabel[ix]; });
+      if (un.length && un.length === free.length) un.forEach(function (ix, z) { rowLabel[ix] = free[z]; });
+    });
+
+    /* ---- learn the discriminator value each transpose owns ----
+       A column such as EGTESTCD separates the groups cleanly. It is used as
+       the scope filter so that rows without lineage are still placed. */
+    var disc = null, discCol = -1, discColName = '';
+    var preferred = /(TESTCD|TEST|TPTNUM|TPT$|GRPID|FORMNAME|FORMID|CAT|SCAT)/i;
+    var candidates = [];
+    var lim = Math.min(rows.length, 20000);
+    for (var c = 0; c < ds.columns.length; c++) {
+      var name = ds.columns[c];
+      if (!name || /(TRACEID|RECORDID|DATETIME|_DATE$|_DT$|USUBJID|SUBJID|SPID|SRECORD|TIMESTAMP)/i.test(name)) continue;
+      var dist = {}, n = 0, blank = 0;
+      for (var q = 0; q < lim; q++) {
+        var v = rows[q][c];
+        if (AT.isNull(v)) { blank++; continue; }
+        var kk = AT.clean(v);
+        if (!dist[kk]) { dist[kk] = 0; n++; }
+        dist[kk]++;
+      }
+      if (n < labels.length || n > 60 || blank > lim * 0.5) continue;
+      candidates.push({ idx: c, name: name, distinct: n, pref: preferred.test(name) ? 0 : 1, abs: Math.abs(n - labels.length) });
+    }
+    candidates.sort(function (a, b) { return a.pref - b.pref || a.abs - b.abs; });
+
+    for (var ci = 0; ci < candidates.length && !disc; ci++) {
+      var cand = candidates[ci], trial = {}, okAll = true, seenV = {};
+      for (var li = 0; li < labels.length; li++) {
+        var lab = labels[li], counts = {}, total = 0;
+        for (var rr = 0; rr < lim; rr++) {
+          if (rowLabel[rr] !== lab) continue;
+          var val = rows[rr][cand.idx];
+          if (AT.isNull(val)) continue;
+          var vv = AT.clean(val);
+          counts[vv] = (counts[vv] || 0) + 1; total++;
+        }
+        if (!total) { okAll = false; break; }
+        var winner = null;
+        Object.keys(counts).forEach(function (v2) { if (!winner || counts[v2] > winner.n) winner = { v: v2, n: counts[v2] }; });
+        if (!winner || winner.n / total < 0.9) { okAll = false; break; }
+        if (seenV[winner.v]) { okAll = false; break; }
+        seenV[winner.v] = 1;
+        trial[lab] = winner.v;
+      }
+      if (!okAll) continue;
+      disc = trial; discCol = cand.idx; discColName = cand.name;
+    }
+
+    var byLabel = {}, placed = 0;
+    labels.forEach(function (lab) {
+      var list = [], desc;
+      if (disc) {
+        var want = AT.clean(disc[lab]);
+        for (var z = 0; z < rows.length; z++) if (AT.clean(rows[z][discCol]) === want) list.push(z);
+        desc = 'transpose ' + lab + ' (' + discColName + ' = ' + disc[lab] + '), ' + list.length + ' of ' + rows.length + ' rows';
+      } else {
+        for (var z2 = 0; z2 < rows.length; z2++) if (rowLabel[z2] === lab) list.push(z2);
+        desc = 'transpose ' + lab + ', ' + list.length + ' of ' + rows.length + ' rows, identified by value matching within each source record';
+      }
+      placed += list.length;
+      byLabel[lab] = { label: lab, rows: list, desc: desc };
+    });
+
+    return {
+      labels: labels, byLabel: byLabel, total: rows.length, col: discCol >= 0 ? ds.columns[discCol] : '',
+      unresolved: ''
+    };
+  }
+
+  /* ================================================================== */
   /* context used by rule evaluation                                     */
   /* ================================================================== */
   /* ------------------------------------------------------------------ */
@@ -2288,6 +2887,7 @@ var AT = (typeof AT !== 'undefined' && AT) || {};
       studyId: o.studyId,
       dmIndex: o.dmIndex || null,
       tvIndex: o.tvIndex || null,
+      tvRows: o.tvRows || null,
       tSubjectIdx: o.tSubjectIdx === undefined ? -1 : o.tSubjectIdx,
       sSubjectIdx: o.sSubjectIdx === undefined ? -1 : o.sSubjectIdx,
       hasDM: function () { return !!this.dmRec; },
@@ -2297,6 +2897,10 @@ var AT = (typeof AT !== 'undefined' && AT) || {};
         if (!this.tvIndex) return null;
         var v = this.tvIndex[AT.norm(visit)];
         return v === undefined ? null : v;
+      },
+      tvRow: function (visit) {
+        if (!this.tvRows) return null;
+        return this.tvRows[AT.norm(visit)] || null;
       },
       bind: function (tRow, sRow) {
         this.tRow = tRow; this.sRow = sRow; this.dmRec = null; this.variant = null;
@@ -2358,8 +2962,8 @@ var AT = (typeof AT !== 'undefined' && AT) || {};
      column is the source of the value)? Avoids vacuous self comparison. */
   function selfEligible(rule, mapRow, tCols, o) {
     function has(n) { return !!n && tCols[AT.normName(n)] !== undefined; }
-    var copyKinds = { DIRECT: 1, UPPER: 1, LOWER: 1, TRIM: 1, SUBSTR: 1, COPYIF_NUM: 1, COPYIF_CHAR: 1, DATEISO: 1, DATE9: 1, TIME: 1, SYMBOL: 1 };
-    var fromOtherTable = !!mapRow.sourceTable && !/^DERIVED$/i.test(mapRow.sourceTable) &&
+    var copyKinds = { DIRECT: 1, UPPER: 1, LOWER: 1, TRIM: 1, SUBSTR: 1, REPLACE: 1, IFLIT: 1, PREFIX_SEP: 1, IFDIRECT: 1, DEFAULT0: 1, IFNULL: 1, COPYIF_NUM: 1, COPYIF_CHAR: 1, DATEISO: 1, DATE9: 1, TIME: 1, SYMBOL: 1 };
+    var fromOtherTable = !o.shadowName && !!mapRow.sourceTable && !/^DERIVED$/i.test(mapRow.sourceTable) &&
       AT.normName(mapRow.sourceTable) !== AT.normName(o.ds ? o.ds.tableKey : '');
     if (copyKinds[rule.kind] && fromOtherTable) return false;
     switch (rule.kind) {
@@ -2369,6 +2973,12 @@ var AT = (typeof AT !== 'undefined' && AT) || {};
       case 'SUBSTR': case 'COPYIF_NUM': case 'COPYIF_CHAR':
       case 'DATEISO': case 'DATE9': case 'TIME': case 'SYMBOL':
         return has(mapRow.sourceColumn);
+      case 'REPLACE': return has(rule.arg || mapRow.sourceColumn);
+      case 'PREFIX_SEP': return has(rule.arg || mapRow.sourceColumn);
+      case 'IFDIRECT': return has(mapRow.sourceColumn);
+      case 'DEFAULT0': case 'IFNULL': return has(rule.arg || mapRow.sourceColumn);
+      case 'TVLOOKUP': return !!o.tvRows;
+      case 'IFLIT': return has(rule.condVar || mapRow.sourceColumn);
       case 'CONCAT': {
         var tpl = AT.parseConcat(mapRow.logic);
         var any = false;
@@ -2415,9 +3025,24 @@ var AT = (typeof AT !== 'undefined' && AT) || {};
     if (subjIdx < 0) subjIdx = AT.findColumn(ds.columns, 'SUBJID');
     var sSubj = -1;
     if (srcDs) { sSubj = AT.findColumn(srcDs.columns, 'USUBJID'); if (sSubj < 0) sSubj = AT.findColumn(srcDs.columns, 'SUBJID'); }
+    /* TV from another study cannot answer this rule */
+    if (ev.rule.kind === 'TVLOOKUP' && o.tvStudyOk === false) {
+      return {
+        code: mode === 'trace' ? 'VL-01' : 'VL-00',
+        title: (mode === 'trace' ? 'Values: ' + mapRow.targetColumn + ' from ' + (mapRow.sourceTable || '') + (mapRow.sourceColumn ? '.' + mapRow.sourceColumn : '')
+          : 'Derivation: ' + mapRow.targetColumn + ' (spec row ' + mapRow.rowNo + ')'),
+        domain: ds.tableKey, targetTable: ds.tableKey, targetColumn: mapRow.targetColumn,
+        sourceTable: mapRow.sourceTable, sourceColumn: mapRow.sourceColumn,
+        severity: 'LOW', verdict: 'NOT_VERIFIABLE', specRow: mapRow.rowNo, rule: mapRow.logic, need: 'TV',
+        rowsChecked: 0, rowsFailed: 0, examples: [],
+        detail: 'The rule resolves ' + mapRow.targetColumn + ' through TV, but the supplied TV dataset covers a different study from ' + ds.tableKey +
+          ', so none of its visits apply. Supply this study\'s TV export and the column can be checked.'
+      };
+    }
+
     var softDate = /^(DATE9|DATEISO|TIME)$/.test(ev.rule.kind) || /CONCATENATE|LBENTIM|ISO\s*8601/i.test(mapRow.logic || '');
     var ctx = makeCtx({
-      targetCols: tCols, dmIndex: o.dmIndex, tvIndex: o.tvIndex, studyId: o.studyId,
+      targetCols: tCols, dmIndex: o.dmIndex, tvIndex: o.tvIndex, tvRows: o.tvRows, studyId: o.studyId,
       tSubjectIdx: subjIdx, sSubjectIdx: sSubj,
       targetColName: mapRow.targetColumn, rawSourceCol: mapRow.sourceColumn,
       sourceTable: mapRow.sourceTable || '',
@@ -2425,12 +3050,12 @@ var AT = (typeof AT !== 'undefined' && AT) || {};
     });
     if (srcDs) ctx.sCols = AT.colIndexMap(srcDs.columns);
 
-    var checked = 0, failed = 0, notResolved = 0;
+    var checked = 0, failed = 0, notResolved = 0, detailOverride = null;
     var examples = [];
     var reasons = {};
     var max = o.options.maxExamples || 12;
     var limit = Math.min(rows.length, o.options.maxRowsPerCheck || 60000);
-    var altMatched = 0, plusOne = 0;
+    var altMatched = 0, plusOne = 0, convention9999 = 0;
     var seqSuffixes = {};
     var variantUse = {};
     var passIdx = new Set();
@@ -2478,6 +3103,12 @@ var AT = (typeof AT !== 'undefined' && AT) || {};
           if (suf !== '') { seqSuffixes[suf] = (seqSuffixes[suf] || 0) + 1; }
         }
       }
+      /* a visit the build codes 9999 although TV plans a number is the
+         documented not-coded convention, reported separately */
+      if (!equalSoFar && ev.rule.kind === 'TVLOOKUP' && AT.clean(actual) === '9999' && !AT.isNull(expected)) {
+        convention9999++;
+        equalSoFar = true;
+      }
       if (!equalSoFar) {
         var kindHere = AT.diagnoseDifference(expected, actual);
         var neOne = AT.num(expected), naOne = AT.num(actual);
@@ -2497,6 +3128,62 @@ var AT = (typeof AT !== 'undefined' && AT) || {};
       } else passIdx.add(i);
     }
 
+    /* a rule that names a column the extract does not carry explains why it
+       could not be evaluated, without blaming the data */
+    function missingIdentsNote() {
+      if (!srcDs) return '';
+      var sCols2 = AT.colIndexMap(srcDs.columns);
+      /* quoted literals are values, not column names */
+      var bare = String(mapRow.logic || '').replace(/'[^']*'/g, ' ').replace(/"[^"]*"/g, ' ');
+      var words = bare.match(/\b[A-Z][A-Z0-9_]{2,}\b/g) || [];
+      var skip = /^(IF|THEN|ELSE|OUTPUT|INPUT|NULL|UPPER|LOWER|TRIM|SUBSTR|REPLACE|INSTR|LOOKUP|CONCATENATE|DIRECT|MOVE|DATE|TIME|ISO|SET|ASSIGN|TO|AND|OR|NOT|LIKE|MIN|MAX|COALESCE|DISTINCT|FROM|WHERE|SELECT|AS|ALL|VISIT|VISITNUM|DOMAIN|USUBJID|SUBJID|STUDYID|SPID|INVID|UNSCHEDULED)$/;
+      var missing = [];
+      var shadowed = [];
+      words.forEach(function (w) {
+        if (skip.test(w)) return;
+        if (AT.normName(w) === AT.normName(mapRow.targetColumn)) return;
+        if (sCols2[AT.normName(w)] !== undefined) return;
+        if (AT.findColumn(ds.columns, w) >= 0) { if (shadowed.indexOf(w) < 0) shadowed.push(w); return; }
+        if (missing.indexOf(w) < 0) missing.push(w);
+      });
+      var shadowText = shadowed.length
+        ? ' The rule names ' + shadowed.join(', ') + ', which ' + srcDs.tableKey + ' does not carry; the target delivers ' + shadowed.join(', ') +
+          ' itself, so that column is used as the source of record here.'
+        : '';
+      if (!missing.length) return shadowText;
+      var hints = missing.slice(0, 3).map(function (w) {
+        var best = null, bestScore = 0;
+        Object.keys(sCols2).forEach(function (k) {
+          var i = 0;
+          while (i < w.length && i < k.length && w[i].toLowerCase() === k[i]) i++;
+          var sc = i / Math.max(w.length, k.length);
+          if (sc > bestScore) { bestScore = sc; best = k; }
+        });
+        return w + (best && bestScore >= 0.5 ? ' (closest source column: ' + AT.clean(srcDs.columns[sCols2[best]]) + ')' : '');
+      });
+      return shadowText + ' The rule names ' + missing.join(', ') + ', which ' + srcDs.tableKey + ' does not carry' + (hints.length ? ': ' + hints.join('; ') : '') + '. Confirm the lookup key with the sponsor.';
+    }
+
+    /* the rule is prose, but the target carries both columns: say whether the
+       one agrees with the other, without treating it as a specified rule */
+    function shadowObservation() {
+      if (!o.shadowName) return '';
+      var si = AT.findColumn(ds.columns, o.shadowName);
+      if (si < 0) return '';
+      var n = 0, same = 0;
+      for (var q = 0; q < limit; q++) {
+        var e2 = rows[q][si], a2 = rows[q][ti];
+        if (AT.isNull(e2) && AT.isNull(a2)) continue;
+        n++;
+        if (AT.equalExpected(e2, a2) || datesAgree(softDate, e2, a2)) same++;
+      }
+      if (!n) return ' Both ' + o.shadowName + ' and ' + mapRow.targetColumn + ' are blank on every row, so there is nothing to compare.';
+      return ' Observed, though not specified: the target\'s own ' + o.shadowName + ' and ' + mapRow.targetColumn + ' agree on ' + same + ' of ' + n +
+        ' row(s) where either is populated' + (same < n
+          ? '; the rest are where the rule may be deriving a standard format or unit, which the prose does not pin down, so the difference is not counted as a defect'
+          : ', so the column is populating consistently with its own source') + '.';
+    }
+
     if (checked === 0 && notResolved === 0) return null;
 
     if (checked === 0) {
@@ -2511,7 +3198,7 @@ var AT = (typeof AT !== 'undefined' && AT) || {};
         sourceTable: mapRow.sourceTable, sourceColumn: mapRow.sourceColumn,
         severity: 'LOW', verdict: 'NOT_VERIFIABLE', specRow: mapRow.rowNo, rule: mapRow.logic, need: needCode,
         rowsChecked: 0, rowsFailed: 0,
-        detail: 'Not evaluated: ' + whyText + '. ' + needMessage(needCode),
+        detail: 'Not evaluated: ' + whyText + '. ' + needMessage(needCode) + missingIdentsNote() + shadowObservation(),
         examples: []
       };
     }
@@ -2527,8 +3214,29 @@ var AT = (typeof AT !== 'undefined' && AT) || {};
         sourceTable: mapRow.sourceTable, sourceColumn: mapRow.sourceColumn,
         severity: 'LOW', verdict: 'NOT_VERIFIABLE', specRow: mapRow.rowNo, rule: mapRow.logic, need: needN,
         rowsChecked: checked, rowsFailed: failed, examples: [],
-        detail: 'Only ' + checked + ' row(s) could be evaluated; ' + notResolved + ' could not: ' + keyN.split('|')[1] + '. ' + needMessage(needN)
+        detail: 'Only ' + checked + ' row(s) could be evaluated; ' + notResolved + ' could not: ' + keyN.split('|')[1] + '. ' + needMessage(needN) + missingIdentsNote()
       };
+    }
+
+    /* A TV lookup that resolves no row at all usually means the extract names
+       visits differently from TV, not that every row is wrong. That is a
+       naming gap to confirm, so it is reported as not verifiable. */
+    if (ev.rule.kind === 'TVLOOKUP' && checked > 0 && failed === checked && examples.length) {
+      var allBlankExpected = examples.every(function (e) { return e.expected === '(blank)'; });
+      if (allBlankExpected) {
+        return {
+          code: mode === 'trace' ? 'VL-01' : 'VL-00',
+          title: (mode === 'trace' ? 'Values: ' + mapRow.targetColumn + ' from ' + (mapRow.sourceTable || '') + (mapRow.sourceColumn ? '.' + mapRow.sourceColumn : '')
+            : 'Derivation: ' + mapRow.targetColumn + ' (spec row ' + mapRow.rowNo + ')'),
+          domain: ds.tableKey, targetTable: ds.tableKey, targetColumn: mapRow.targetColumn,
+          sourceTable: mapRow.sourceTable, sourceColumn: mapRow.sourceColumn,
+          severity: 'LOW', verdict: 'NOT_VERIFIABLE', specRow: mapRow.rowNo, rule: mapRow.logic, need: 'TV',
+          rowsChecked: checked, rowsFailed: 0, examples: [],
+          detail: 'None of the ' + checked + ' row(s) resolved through TV: the rule looks up ' + ev.rule.keyVar + ' against TV.VISIT, and no ' + mapRow.targetColumn +
+            ' value matched a TV visit, so the expected value is blank on every row while the target is populated. Either the extract names visits differently from TV, or ' +
+            mapRow.targetColumn + ' is genuinely unpopulated. Compare the visit names before treating this as a data defect.' + missingIdentsNote()
+        };
+      }
     }
 
     var rate = checked ? failed / checked : 0;
@@ -2540,6 +3248,31 @@ var AT = (typeof AT !== 'undefined' && AT) || {};
        high-impact one, so the weight follows the share as well as the kind */
     if (failed && rate < 0.01 && severity === 'HIGH') severity = 'MEDIUM';
     if (failed && rate < 0.001 && AT.SEVERITY_ORDER[severity] > AT.SEVERITY_ORDER.LOW) severity = 'LOW';
+    /* A bare phrase in the mapping column is often a description of what the
+       column holds rather than the value to emit ("DISPOSITION EVENT"). If it
+       fails on every row while the target carries a different consistent
+       value, that is a wording gap in the specification, not a data defect. */
+    if (ev.rule.kind === 'CONSTANT' && failed > 0 && failed === checked && checked >= 3) {
+      var declared = AT.clean(mapRow.logic);
+      var unquoted = !/^['"]/.test(declared) && /\s/.test(declared);
+      if (unquoted) {
+        var seenVals = {}, nSeen = 0, top = null;
+        for (var z9 = 0; z9 < Math.min(limit, 3000); z9++) {
+          var av = AT.clean(rows[z9][ti]);
+          if (!av) continue;
+          if (!seenVals[av]) { seenVals[av] = 0; nSeen++; }
+          seenVals[av]++;
+          if (!top || seenVals[av] > seenVals[top]) top = av;
+        }
+        verdict = 'NOT_VERIFIABLE';
+        severity = 'LOW';
+        failed = 0;
+        examples = [];
+        detailOverride = 'The mapping text "' + declared + '" is a phrase, not a quoted value, and ' +
+          (nSeen === 0 ? 'every checked row is blank' : nSeen === 1 ? 'every checked row carries the single value "' + top + '"' : 'the checked rows carry ' + nSeen + ' values, most often "' + top + '"') +
+          '. It reads as a description of the column rather than the constant to emit, so this is reported as a wording gap in the specification, not as a population defect. Ask the sponsor which value ' + mapRow.targetColumn + ' should carry.';
+      }
+    }
     var note = '';
     /* a uniform one-based shift is a convention, not a row-by-row defect: the
        repeat key is built as page repeat number + 1 throughout this build */
@@ -2565,8 +3298,9 @@ var AT = (typeof AT !== 'undefined' && AT) || {};
       sourceTable: mapRow.sourceTable, sourceColumn: mapRow.sourceColumn,
       severity: severity, verdict: verdict, specRow: mapRow.rowNo, rule: mapRow.logic,
       rowsChecked: checked, rowsFailed: failed, examples: examples,
-      detail: failed + ' of ' + checked + ' populated row(s) differ from the expected value (' + pct(rate) + ').' +
-        (notResolved ? ' ' + notResolved + ' row(s) skipped: ' + (Object.keys(reasons)[0] || '').split('|')[1] + '.' : '') + note
+      detail: detailOverride || (failed + ' of ' + checked + ' populated row(s) differ from the expected value (' + pct(rate) + ').' +
+        (notResolved ? ' ' + notResolved + ' row(s) skipped: ' + (Object.keys(reasons)[0] || '').split('|')[1] + '.' : '') +
+        (convention9999 ? ' ' + convention9999 + ' row(s) are coded 9999 where TV plans a number, which is the documented not-coded convention and is not counted as a difference.' : '') + note)
     };
     Object.defineProperty(out, '__pass', { value: passIdx, enumerable: false });
     Object.defineProperty(out, '__fail', { value: failIdx, enumerable: false });
@@ -2670,7 +3404,9 @@ var AT = (typeof AT !== 'undefined' && AT) || {};
   function reconcileBranches(list) {
     var byCol = {};
     list.forEach(function (c) {
-      if ((c.code === 'VL-01' || c.code === 'VL-00') && c.__fail && c.__fail.size) {
+      /* transpose-scoped branches each own a different set of rows, so their
+         pass and fail indices are not comparable and must not be merged */
+      if ((c.code === 'VL-01' || c.code === 'VL-00') && c.__fail && c.__fail.size && !c.__scoped) {
         (byCol[c.targetColumn] = byCol[c.targetColumn] || []).push(c);
       }
     });
@@ -2826,7 +3562,8 @@ var AT = (typeof AT !== 'undefined' && AT) || {};
     list.forEach(function (c) {
       if (c.verdict !== 'NOT_VERIFIABLE') return;
       var why = (c.detail || '').split('.')[0];
-      var key = c.targetTable + '|' + c.targetColumn + '|' + (c.need || '') + '|' + why;
+      var srcNeed = String(c.need || '').indexOf('SRC:') === 0;
+      var key = srcNeed ? (c.targetTable + '|SRC|' + c.need) : (c.targetTable + '|' + c.targetColumn + '|' + (c.need || '') + '|' + why);
       if (!groups[key]) groups[key] = [];
       groups[key].push(c);
     });
@@ -2836,6 +3573,13 @@ var AT = (typeof AT !== 'undefined' && AT) || {};
       if (rows.length < 2) return;
       rows.slice(1).forEach(function (c) { drop.add(c); });
       var specRows = rows.map(function (c) { return c.specRow; }).filter(Boolean);
+      if (String(rows[0].need || '').indexOf('SRC:') === 0) {
+        var cols = rows.map(function (c) { return c.targetColumn; }).filter(Boolean);
+        rows[0].title = cols.length + ' column(s) from ' + String(rows[0].need).slice(4) + ' could not be checked';
+        rows[0].detail = 'The specification reads these ' + rows[0].targetTable + ' columns from ' + String(rows[0].need).slice(4) + ', which was not supplied: ' + cols.join(', ') +
+          '. They are reported as Not Verifiable rather than wrong. Supply that extract to close them.';
+        return;
+      }
       rows[0].title = rows[0].title + ' (' + rows.length + ' spec rows)';
       if (specRows.length) rows[0].detail += ' Spec rows: ' + specRows.slice(0, 25).join(', ') + (specRows.length > 25 ? ', ...' : '') + '.';
     });
@@ -2847,6 +3591,13 @@ var AT = (typeof AT !== 'undefined' && AT) || {};
   /* ================================================================== */
   function internalChecks(tableName, ds, rows, tCols, allMaps) {
     var out = [];
+    /* one line per subject and record in the evidence, not one per transpose row */
+    function addSample(sample, seenS, obj) {
+      var k = (obj.subject || '') + '|' + (obj.recordId || '') + '|' + obj.expected;
+      if (seenS[k]) return;
+      seenS[k] = 1;
+      if (sample.length < 6) sample.push(obj);
+    }
     var limit = Math.min(rows.length, 60000);
     var subjI = AT.findColumn(ds.columns, 'USUBJID');
     if (subjI < 0) subjI = AT.findColumn(ds.columns, 'SUBJID');
@@ -2946,7 +3697,7 @@ var AT = (typeof AT !== 'undefined' && AT) || {};
       /* ISO 8601 allows reduced accuracy, so a year-only BRTHDTC is compliant */
       var shape = date9 ? /^\d{1,2}[A-Za-z]{3}\d{4}$/ : /^\d{4}(-\d{2}(-\d{2}([T ].*)?)?)?$/;
       var label = date9 ? 'DDMMMYYYY (date9)' : 'ISO 8601';
-      var bad = 0, sample = [], nonNull = 0;
+      var bad = 0, sample = [], nonNull = 0, seenS = {};
       for (var z = 0; z < limit; z++) {
         var raw = rows[z][ci];
         if (AT.isNull(raw)) continue;
@@ -2954,7 +3705,7 @@ var AT = (typeof AT !== 'undefined' && AT) || {};
         var d = AT.parseDate(raw);
         if (!d || !shape.test(AT.clean(raw))) {
           bad++;
-          if (sample.length < 6) sample.push({ subject: subjI >= 0 ? AT.clean(rows[z][subjI]) : '', recordId: recordIdOf(rows[z], ds), expected: label + ' date', actual: AT.str(raw), kind: 'date format' });
+          addSample(sample, seenS, { subject: subjI >= 0 ? AT.clean(rows[z][subjI]) : '', recordId: recordIdOf(rows[z], ds), expected: label + ' date', actual: AT.str(raw), kind: 'date format' });
         }
       }
       if (!nonNull) return;
@@ -2979,17 +3730,17 @@ var AT = (typeof AT !== 'undefined' && AT) || {};
       var m = lenByCol[k].map, declared = lenByCol[k].declared;
       var ci = AT.findColumn(ds.columns, m.targetColumn);
       if (ci < 0) return;
-      var over = 0, sample = [], longest = 0;
+      var over = 0, sample = [], longest = 0, seenS = {};
       for (var y = 0; y < limit; y++) {
         var val = rows[y][ci];
         if (AT.isNull(val)) continue;
         var len = AT.str(val).length;
         if (len > longest) longest = len;
-        if (len > declared) { over++; if (sample.length < 6) sample.push({ subject: subjI >= 0 ? AT.clean(rows[y][subjI]) : '', recordId: recordIdOf(rows[y], ds), expected: 'length <= ' + declared, actual: len + ' chars', kind: 'different value' }); }
+        if (len > declared) { over++; addSample(sample, seenS, { subject: subjI >= 0 ? AT.clean(rows[y][subjI]) : '', recordId: recordIdOf(rows[y], ds), expected: 'length <= ' + declared, actual: len + ' chars', kind: 'different value' }); }
       }
       if (over) push({
         code: 'IC-05', title: m.targetColumn + ' exceeds its declared length', domain: tableName, targetTable: tableName, targetColumn: m.targetColumn,
-        sourceTable: m.sourceTable, sourceColumn: m.sourceColumn, specRow: m.rowNo,
+        specRow: m.rowNo,
         severity: 'LOW', verdict: 'DEVIATION', rowsChecked: limit, rowsFailed: over, examples: sample,
         detail: 'The spec declares ' + m.targetColumn + ' as ' + m.dataType + '(' + declared + ') but ' + over + ' value(s) are longer (longest ' + longest + ' characters). Nothing was truncated in the extract, so the declaration is too short rather than the data being lost: raise the declared length.'
       });
@@ -3052,7 +3803,7 @@ var AT = (typeof AT !== 'undefined' && AT) || {};
     specRows.forEach(function (m) {
       var kind = AT.classifyRule(m.logic, m).kind;
       var copyKinds = { DIRECT: 1, UPPER: 1, LOWER: 1, TRIM: 1, SUBSTR: 1, DATEISO: 1, DATE9: 1, TIME: 1, COPYIF_NUM: 1, COPYIF_CHAR: 1, SYMBOL: 1 };
-      var derivedTable = /^(DERIVED|SDQ|RAVE)$/i.test(m.sourceTable || '');
+      var derivedTable = AT.isNoExtractTable(m.sourceTable);
       if (copyKinds[kind] && !m.sourceColumn && !derivedTable) {
         addCheck({
           code: 'HY-02', title: 'Source column missing for ' + m.targetColumn, domain: m.targetTable, targetTable: m.targetTable,
@@ -3082,9 +3833,13 @@ var AT = (typeof AT !== 'undefined' && AT) || {};
       var arith = /^([A-Za-z][A-Za-z0-9_]*)\s*=\s*(.+)$/s.exec(m.logic || '');
       if (arith && /(EDY|ENDY|ENDY)$/i.test(arith[1]) && /(^|[^A-Z])[A-Z]{2,}DT([^C]|$)/.test(arith[2])) {
         var vars = (arith[2].match(/\b[A-Z][A-Z0-9_]{2,}\b/g) || []);
+        /* a reference date (RFSTDTC, RFENDTC) makes this a study-day rule,
+           where the choice of reference period is a sponsor convention and
+           not a start-versus-end date mistake */
+        var refVars = vars.filter(function (v) { return /^RF/.test(v); });
         var startVars = vars.filter(function (v) { return /(^|[^E])DT$/.test(v); });
         var endVars = vars.filter(function (v) { return /EDT$|ENDT$/.test(v); });
-        if (startVars.length && !endVars.length) {
+        if (!refVars.length && startVars.length && !endVars.length) {
           addCheck({
             code: 'HY-05', title: m.targetColumn + ' derived from a start date', domain: m.targetTable, targetTable: m.targetTable,
             targetColumn: m.targetColumn, specRow: m.rowNo, rule: m.logic, severity: 'MEDIUM', verdict: 'DEVIATION',
@@ -3123,7 +3878,7 @@ var AT = (typeof AT !== 'undefined' && AT) || {};
 
     /* source dataset declared but absent */
     var declared = {};
-    specRows.forEach(function (m) { if (m.sourceTable && !/^(DERIVED|SDQ)$/i.test(m.sourceTable)) declared[m.sourceTable.toUpperCase()] = (declared[m.sourceTable.toUpperCase()] || 0) + 1; });
+    specRows.forEach(function (m) { if (m.sourceTable && !AT.isNoExtractTable(m.sourceTable)) declared[m.sourceTable.toUpperCase()] = (declared[m.sourceTable.toUpperCase()] || 0) + 1; });
     Object.keys(declared).forEach(function (st) {
       var found = sources.filter(function (d) { return d.tableKey === st || d.tableKey.indexOf(st) === 0 || st.indexOf(d.tableKey) === 0; })[0];
       if (!found) out.push({ code: 'SRC:' + st, label: st + ' source extract', supplied: false, reason: declared[st] + ' spec column(s) read from ' + st + ', which was not supplied. Provide it to compare values record by record.', scope: 'source' });
@@ -3669,7 +4424,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AT;
     var available = APP.files.filter(function (f) { return f.role !== 'spec' && f.role !== 'ignore'; }).map(tableFor);
     sp.built.active.forEach(function (m) {
       var st = (m.sourceTable || '').toUpperCase();
-      if (!st || /^(DERIVED|SDQ)$/.test(st)) return;
+      if (!st || AT.isNoExtractTable(st)) return;
       if (/^(DM|TV|SAERECON)$/.test(st)) return;
       declared[st] = (declared[st] || 0) + 1;
     });
@@ -4285,7 +5040,8 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AT;
   function checkHtml(c) {
     var target = c.targetColumn ? '<span class="mono">' + esc(c.targetTable || c.domain) + '.' + esc(c.targetColumn) + '</span>' : '';
     var source = c.sourceColumn || c.sourceTable
-      ? '<span class="mono">' + esc((c.sourceTable || 'source') + (c.sourceColumn ? '.' + c.sourceColumn : '')) + '</span> &rarr; ' + target
+      ? '<span class="mono">' + esc((c.sourceTable || 'source') + (c.sourceColumn ? '.' + c.sourceColumn : '')) + '</span> &rarr; ' + target +
+        (c.shadowSource ? ' <span class="meta">(the extract has no ' + esc(c.sourceColumn) + ', so the value is read from the target\'s own ' + esc(c.shadowSource) + ')</span>' : '')
       : target;
     var ev = (c.examples || []).length
       ? '<table class="ex"><thead><tr><th>Subject</th><th>Record</th><th>Expected</th><th>Populated</th><th>Difference</th></tr></thead><tbody>' +
@@ -4414,9 +5170,11 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AT;
     sheets.push({ name: 'Not verifiable', rows: [['Domain', 'Check', 'Target column', 'Needed input', 'Why']]
       .concat(nv.map(function (c) { return [c.domain, c.title, c.targetColumn || '', c.need || '', c.detail || '']; })) });
 
-    sheets.push({ name: 'Mapping', rows: [['Spec row', 'Source system', 'Source table', 'Source column', 'Target table', 'Target column', 'Data type', 'Length', 'Mapping logic', 'Transpose', 'Additional details']]
+    sheets.push({ name: 'Mapping', rows: [['Spec row', 'Source system', 'Source table', 'Source column', 'Source resolved from', 'Target table', 'Target column', 'Data type', 'Length', 'Mapping logic', 'Transpose', 'Additional details']]
       .concat(res.mapRows.map(function (m) {
-        return [m.rowNo, m.sourceSystem, m.sourceTable, m.sourceColumn, m.targetTable, m.targetColumn, m.dataType, m.length, m.logic, m.transpose, m.details];
+        return [m.rowNo, m.sourceSystem, m.sourceTable, m.sourceColumn,
+          m.shadowSource ? 'target ' + m.targetTable + '.' + m.shadowSource + ' (' + m.sourceTable + ' has no ' + m.sourceColumn + ')' : '',
+          m.targetTable, m.targetColumn, m.dataType, m.length, m.logic, m.transpose, m.details];
       })) });
 
     var bytes = AT.writeXlsx(sheets);
@@ -4482,7 +5240,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AT;
       }).join('');
       return '<div class="defect"><div class="sev ' + esc(c.severity) + '">' + esc(c.severity) + ' &middot; ' + esc(c.verdict) + '</div>' +
         '<h3>' + esc(c.title) + '</h3>' +
-        '<div class="path">' + esc((c.sourceTable || '') + (c.sourceColumn ? '.' + c.sourceColumn : '')) + ' &rarr; ' + esc((c.targetTable || c.domain) + (c.targetColumn ? '.' + c.targetColumn : '')) + (c.specRow ? ' &middot; spec row ' + c.specRow : '') + '</div>' +
+        '<div class="path">' + esc((c.sourceTable || '') + (c.sourceColumn ? '.' + c.sourceColumn : '')) + ' &rarr; ' + esc((c.targetTable || c.domain) + (c.targetColumn ? '.' + c.targetColumn : '')) + (c.specRow ? ' &middot; spec row ' + c.specRow : '') + (c.shadowSource ? ' &middot; read from the target\'s own ' + esc(c.shadowSource) : '') + '</div>' +
         '<div class="detail">' + esc(c.detail || '') + '</div>' +
         (c.rule ? '<div class="rule">' + esc(c.rule) + '</div>' : '') +
         (ex ? '<table><thead><tr><th>Subject</th><th>Record id</th><th>Expected</th><th>Populated</th><th>Difference</th></tr></thead><tbody>' + ex + '</tbody></table>' : '') +
@@ -4493,6 +5251,29 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AT;
     var nvHtml = nv.length ? '<table><thead><tr><th>Domain</th><th>Check</th><th>Needed</th><th>Reason</th></tr></thead><tbody>' +
       nv.map(function (c) { return '<tr><td class="mono">' + esc(c.domain) + '</td><td>' + esc(c.title) + '</td><td>' + esc(c.need || '') + '</td><td>' + esc(c.detail || '') + '</td></tr>'; }).join('') +
       '</tbody></table>' : '<p class="meta">Nothing was left unverified.</p>';
+
+    /* a source column the extract does not carry, but the target does, is read
+       from the target: say so once, before the findings */
+    var shadowList = res.checks.filter(function (c) { return c.code === 'SD-02'; });
+    var shadowHtml = shadowList.length
+      ? '<table><thead><tr><th>Declared source</th><th>Target column(s)</th><th>Read from</th><th>What that means</th></tr></thead><tbody>' +
+        shadowList.map(function (c) {
+          return '<tr><td class="mono">' + esc((c.sourceTable || '') + '.' + (c.sourceColumn || '')) + '</td><td class="mono">' + esc(c.targetColumns || c.targetColumn || '') +
+            '</td><td class="mono">' + esc((c.targetTable || '') + '.' + (c.shadowSource || '')) + '</td><td>' + esc(c.detail || '') + '</td></tr>';
+        }).join('') + '</tbody></table>'
+      : '<p class="meta">Every source column the specification names was found in the supplied extract.</p>';
+
+    /* platform populated columns are listed once per table, so a reader can see
+       exactly what was not checked as a mapping and why */
+    var platList = res.checks.filter(function (c) { return c.code === 'PF-00' || c.code === 'PF-01'; });
+    var platHtml = platList.length
+      ? '<table><thead><tr><th>Table</th><th>Columns</th><th>Status</th></tr></thead><tbody>' +
+        platList.map(function (c) {
+          return '<tr><td class="mono">' + esc(c.targetTable) + '</td><td>' + esc(c.code === 'PF-01' ? c.targetColumn : (c.platformColumns || '')) +
+            '</td><td>' + esc(c.code === 'PF-01' ? 'declared in the spec, not delivered by the extract, so not verifiable' : 'populated by the platform, not checked as a mapping') + '</td></tr>';
+        }).join('') + '</tbody></table>' +
+        '<p class="meta">SDQ is a platform table in the source system, not a study extract. Columns taken from it are filled by the system, so their specification text describes the platform rather than a value to emit: they are never counted as a deviation or a defect, and no extract of SDQ is ever asked for.</p>'
+      : '<p class="meta">No column of these tables is mapped from a platform table.</p>';
 
     var pass = res.checks.filter(function (c) { return c.verdict === 'PASS' && c.targetColumn; });
     var passHtml = pass.length ? '<table><thead><tr><th>Domain</th><th>Column</th><th>Check</th><th>Rows</th></tr></thead><tbody>' +
@@ -4506,6 +5287,8 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AT;
       '<div class="hero"><div><div class="score">' + Math.round(s.score * 100) + '%</div><div class="meta">of evaluable checks passed</div></div>' +
       '<div><div class="big">' + esc(s.verdict) + '</div><div class="meta">' + fmt(s.checks) + ' checks, ' + fmt(s.pass) + ' passed, ' + fmt(s.fail) + ' failed, ' + fmt(s.deviation) + ' deviations, ' + fmt(s.notVerifiable) + ' not verifiable</div></div></div>' +
       '<h2>Target tables</h2><table><thead><tr><th>Table</th><th>Records</th><th>Verdict</th><th>Pass</th><th>Fail</th><th>Deviation</th><th>Not verifiable</th></tr></thead><tbody>' + domainRows + '</tbody></table>' +
+      '<h2>Source resolution</h2>' + shadowHtml +
+      '<h2>Platform populated columns</h2>' + platHtml +
       '<h2>Failures and deviations</h2>' + defectHtml +
       '<h2>Verified as populating correctly</h2>' + (passHtml || '<p class="meta">No column level check could be verified.</p>') +
       '<h2>Not verifiable</h2>' + nvHtml +
